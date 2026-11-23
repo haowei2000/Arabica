@@ -9,6 +9,13 @@ struct EvaluationCapability: Equatable {
             && capability["get"] as? String == "_arabica/evaluation/get"
             && capability["refresh"] as? String == "_arabica/evaluation/refresh"
     }
+
+    static func supportsScoring(by result: [String: Any]) -> Bool {
+        guard supported(by: result),
+              let meta = result["_meta"] as? [String: Any],
+              let capability = meta["arabica.evaluation"] as? [String: Any] else { return false }
+        return capability["score"] as? String == "_arabica/evaluation/score"
+    }
 }
 
 struct EvaluationSnapshot: Decodable, Equatable, Sendable {
@@ -345,6 +352,48 @@ final class EvaluationModel: ObservableObject {
         await performPolicyAction(action: "propose", policyId: policyId)
     }
 
+    @discardableResult
+    func scoreRun(
+        runId: String,
+        taskId: String,
+        criteria: [RunScoreCriterionDraft],
+        scorer: String = "evidence-checks"
+    ) async -> Bool {
+        guard supported, !isMutating, let session = sessionID, let request else { return false }
+        let spec: [String: Any]
+        switch EvaluationInspectorLogic.buildAcceptanceSpecPayload(taskId: taskId, criteria: criteria) {
+        case .success(let payload):
+            spec = payload
+        case .failure(let validationError):
+            self.error = validationError.localizedDescription
+            return false
+        }
+
+        let scope = generation
+        isMutating = true
+        error = nil
+        defer { if generation == scope { isMutating = false } }
+        do {
+            let params: [String: Any] = [
+                "sessionId": session,
+                "runId": runId,
+                "specification": spec,
+                "scorer": scorer,
+            ]
+            let response = try await request("_arabica/evaluation/score", params)
+            guard generation == scope, !Task.isCancelled else { return false }
+            let next = try EvaluationSnapshot.decode(response, session: session)
+            mergeSnapshot(next, for: session)
+            queriedAt = Date()
+            message = "Scored run \(String(runId.prefix(8))) with \(criteria.count) \(criteria.count == 1 ? "criterion" : "criteria")."
+            return true
+        } catch {
+            guard generation == scope, !Task.isCancelled else { return false }
+            self.error = "Failed to score run: \(error.localizedDescription)"
+            return false
+        }
+    }
+
     private func performPolicyAction(
         action: String,
         policyId: String? = nil,
@@ -577,5 +626,130 @@ enum EvaluationInspectorLogic {
         let inText = input.map(formatCount) ?? "—"
         let outText = output.map(formatCount) ?? "—"
         return "\(inText) / \(outText)"
+    }
+
+    static func buildAcceptanceSpecPayload(
+        taskId: String,
+        criteria: [RunScoreCriterionDraft]
+    ) -> Result<[String: Any], RunScoreValidationError> {
+        let trimmedTask = taskId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTask.isEmpty else {
+            return .failure(.emptyTaskId)
+        }
+        guard !criteria.isEmpty else {
+            return .failure(.emptyCriteria)
+        }
+        var seenIDs = Set<String>()
+        var encodedCriteria: [[String: Any]] = []
+        for item in criteria {
+            let id = item.criterionId.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !id.isEmpty else {
+                return .failure(.emptyCriterionId)
+            }
+            guard seenIDs.insert(id).inserted else {
+                return .failure(.duplicateCriterionId(id))
+            }
+            let value = item.kind == .outputContains
+                ? item.value
+                : item.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !value.isEmpty else {
+                return .failure(.emptyCheckValue(id))
+            }
+            if item.kind == .outputRegex, (try? NSRegularExpression(pattern: value)) == nil {
+                return .failure(.invalidRegex(id))
+            }
+            let check: [String: Any]
+            switch item.kind {
+            case .outputContains:
+                check = ["type": "output_contains", "value": value]
+            case .outputRegex:
+                check = ["type": "output_regex", "pattern": value]
+            case .toolSucceeded:
+                check = ["type": "tool_succeeded", "name": value]
+            }
+            encodedCriteria.append([
+                "id": id,
+                "check": check,
+                "weight": 1.0,
+                "required": item.required,
+            ])
+        }
+        return .success([
+            "task_id": trimmedTask,
+            "version": 1,
+            "criteria": encodedCriteria,
+        ])
+    }
+}
+
+enum RunScoreCheckKind: String, CaseIterable, Identifiable, Equatable {
+    case outputContains = "output_contains"
+    case outputRegex = "output_regex"
+    case toolSucceeded = "tool_succeeded"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .outputContains: return "Output Contains"
+        case .outputRegex: return "Output Regex"
+        case .toolSucceeded: return "Tool Succeeded"
+        }
+    }
+
+    var placeholder: String {
+        switch self {
+        case .outputContains: return "Expected substring in final answer"
+        case .outputRegex: return "Regular expression pattern"
+        case .toolSucceeded: return "Tool name (e.g. shell, write_file)"
+        }
+    }
+}
+
+struct RunScoreCriterionDraft: Identifiable, Equatable {
+    let id: UUID
+    var criterionId: String
+    var kind: RunScoreCheckKind
+    var value: String
+    var required: Bool
+
+    init(
+        id: UUID = UUID(),
+        criterionId: String,
+        kind: RunScoreCheckKind = .outputContains,
+        value: String = "",
+        required: Bool = true
+    ) {
+        self.id = id
+        self.criterionId = criterionId
+        self.kind = kind
+        self.value = value
+        self.required = required
+    }
+}
+
+enum RunScoreValidationError: Error, LocalizedError, Equatable {
+    case emptyTaskId
+    case emptyCriteria
+    case emptyCriterionId
+    case duplicateCriterionId(String)
+    case emptyCheckValue(String)
+    case invalidRegex(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .emptyTaskId:
+            return "Task ID is required."
+        case .emptyCriteria:
+            return "Add at least one acceptance criterion."
+        case .emptyCriterionId:
+            return "Every criterion must have a non-empty ID."
+        case .duplicateCriterionId(let id):
+            return "Duplicate criterion ID: \(id)."
+        case .emptyCheckValue(let id):
+            return "Criterion '\(id)' requires a non-empty value."
+        case .invalidRegex(let id):
+            return "Criterion '\(id)' contains an invalid regular expression."
+        }
     }
 }

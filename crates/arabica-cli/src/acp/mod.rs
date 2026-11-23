@@ -1147,6 +1147,7 @@ async fn serve(
                                     "get": "_arabica/evaluation/get",
                                     "refresh": "_arabica/evaluation/refresh",
                                     "policyAction": "_arabica/evaluation/policy/action",
+                                    "score": "_arabica/evaluation/score",
                                     "asynchronous": true
                                 }),
                             ),
@@ -1334,6 +1335,20 @@ async fn serve(
                             responder: Responder<serde_json::Value>,
                             _connection: ConnectionTo<Client>| {
                     match evaluation::policy_action(&state, &request).await {
+                        Ok(view) => responder.respond(view),
+                        Err(error) => responder.respond_with_error(error),
+                    }
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let state = state.clone();
+                async move |request: evaluation::ScoreRunRequest,
+                            responder: Responder<serde_json::Value>,
+                            _connection: ConnectionTo<Client>| {
+                    match evaluation::score_run(&state, &request) {
                         Ok(view) => responder.respond(view),
                         Err(error) => responder.respond_with_error(error),
                     }

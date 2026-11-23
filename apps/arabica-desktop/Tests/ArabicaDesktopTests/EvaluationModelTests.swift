@@ -490,4 +490,53 @@ final class EvaluationModelTests: XCTestCase {
         ])
         XCTAssertEqual(pending.map(\.version), [3, 2])
     }
+
+    func testBuildAcceptanceSpecPayloadValidationAndScoreRunRPC() async {
+        let emptyTask = EvaluationInspectorLogic.buildAcceptanceSpecPayload(taskId: "  ", criteria: [])
+        XCTAssertEqual(emptyTask.error, .emptyTaskId)
+
+        let dupCriteria = [
+            RunScoreCriterionDraft(criterionId: "c1", kind: .outputContains, value: "ok", required: true),
+            RunScoreCriterionDraft(criterionId: "c1", kind: .toolSucceeded, value: "shell", required: false),
+        ]
+        XCTAssertEqual(
+            EvaluationInspectorLogic.buildAcceptanceSpecPayload(taskId: "t1", criteria: dupCriteria).error,
+            .duplicateCriterionId("c1")
+        )
+
+        let badRegex = [
+            RunScoreCriterionDraft(criterionId: "r1", kind: .outputRegex, value: "[unclosed", required: true)
+        ]
+        XCTAssertEqual(
+            EvaluationInspectorLogic.buildAcceptanceSpecPayload(taskId: "t1", criteria: badRegex).error,
+            .invalidRegex("r1")
+        )
+
+        let model = EvaluationModel()
+        var capturedMethod: String?
+        var capturedParams: [String: Any]?
+        model.connect(supported: true) { method, params in
+            capturedMethod = method
+            capturedParams = params
+            return self.view(report: true)
+        }
+        model.select("session")
+        let validCriteria = [
+            RunScoreCriterionDraft(criterionId: "has-answer", kind: .outputContains, value: "done", required: true),
+            RunScoreCriterionDraft(criterionId: "tool-ok", kind: .toolSucceeded, value: "shell", required: false),
+        ]
+        let ok = await model.scoreRun(runId: "run-12345678", taskId: "task-1", criteria: validCriteria)
+        XCTAssertTrue(ok)
+        XCTAssertEqual(capturedMethod, "_arabica/evaluation/score")
+        XCTAssertEqual(capturedParams?["runId"] as? String, "run-12345678")
+        XCTAssertEqual(capturedParams?["scorer"] as? String, "evidence-checks")
+        XCTAssertEqual(model.message, "Scored run run-1234 with 2 criteria.")
+    }
+}
+
+private extension Result {
+    var error: Failure? {
+        if case .failure(let err) = self { return err }
+        return nil
+    }
 }

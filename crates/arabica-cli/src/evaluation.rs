@@ -262,6 +262,30 @@ fn print_quality<T: serde::Serialize>(result: QualityResult<T>, json: bool) -> i
     }
 }
 
+pub(crate) fn score_session_run(
+    home: &Path,
+    workspace: &arabica_protocol::WorkspaceId,
+    session: &arabica_protocol::SessionId,
+    run_id: &str,
+    specification: &arabica_runtime::AcceptanceSpec,
+    scorer: &str,
+) -> QualityResult<arabica_runtime::RunEvaluation> {
+    specification.validate()?;
+    let mut db = arabica_adapters::SqliteEvaluationStore::open(&home.join("evaluation.sqlite3"))?;
+    let mut runs = session_runs(home, workspace, session, &mut db)?;
+    let run = runs
+        .iter_mut()
+        .find(|run| run.snapshot.run_id.0 == run_id)
+        .ok_or("terminal run not found in this session")?;
+    let registry = arabica_runtime::EvaluationRegistry::builtins(
+        &arabica_runtime::EvaluationConfig::default(),
+    )?;
+    let acceptance = registry.acceptance(scorer, &run.snapshot, specification)?;
+    db.save_acceptance(&run.snapshot, specification, &acceptance)?;
+    run.acceptance = Some(acceptance);
+    Ok(run.clone())
+}
+
 fn run_quality(
     session: String,
     workspace: Option<String>,
@@ -272,24 +296,21 @@ fn run_quality(
         let home = arabica_adapters::default_arabica_home()?;
         let workspace = workspace_identity(workspace)?;
         let session = arabica_protocol::SessionId::new(session);
-        let mut db =
-            arabica_adapters::SqliteEvaluationStore::open(&home.join("evaluation.sqlite3"))?;
-        let mut runs = session_runs(&home, &workspace, &session, &mut db)?;
         if let Some((run_id, path, scorer)) = score {
             let specification: arabica_runtime::AcceptanceSpec = bounded_json(&path)?;
-            let run = runs
-                .iter_mut()
-                .find(|run| run.snapshot.run_id.0 == run_id)
-                .ok_or("terminal run not found in this session")?;
-            let registry = arabica_runtime::EvaluationRegistry::builtins(
-                &arabica_runtime::EvaluationConfig::default(),
+            let scored = score_session_run(
+                &home,
+                &workspace,
+                &session,
+                &run_id,
+                &specification,
+                &scorer,
             )?;
-            let acceptance = registry.acceptance(&scorer, &run.snapshot, &specification)?;
-            db.save_acceptance(&run.snapshot, &specification, &acceptance)?;
-            run.acceptance = Some(acceptance);
-            runs.retain(|run| run.snapshot.run_id.0 == run_id);
+            return Ok(vec![scored]);
         }
-        Ok(runs)
+        let mut db =
+            arabica_adapters::SqliteEvaluationStore::open(&home.join("evaluation.sqlite3"))?;
+        session_runs(&home, &workspace, &session, &mut db)
     })();
     print_quality(result, json)
 }
