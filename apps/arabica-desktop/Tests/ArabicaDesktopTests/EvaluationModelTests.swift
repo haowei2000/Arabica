@@ -422,4 +422,72 @@ final class EvaluationModelTests: XCTestCase {
         await pollTask.value
         XCTAssertFalse(model.isPolling)
     }
+
+    func testTokenFormattingDiagnosticsAndMultiplePendingProposals() throws {
+        XCTAssertEqual(EvaluationInspectorLogic.formatTokens(nil, nil), "—")
+        XCTAssertEqual(EvaluationInspectorLogic.formatTokens(850, 120), "850 / 120")
+        XCTAssertEqual(EvaluationInspectorLogic.formatTokens(12_400, 1_500_000), "12.4k / 1.5M")
+
+        var response = view()
+        var report = response["report"] as! [String: Any]
+        report["context"] = [
+            "plugin": ["id": "behavior-clusters", "version": 1],
+            "evidence_fingerprint": "ev1",
+            "data": [
+                "groups": [],
+                "diagnostics": [["type": "insufficient_samples", "found": 3, "required": 12]]
+            ]
+        ]
+        report["model"] = [
+            "plugin": ["id": "observational", "version": 1],
+            "evidence_fingerprint": "ev2",
+            "data": [
+                "groups": [],
+                "diagnostics": [["type": "missing_or_changing_model_registry", "runs": 2]]
+            ]
+        ]
+        report["runs"] = [[
+            "snapshot": [
+                "run_id": "run-tok",
+                "session_id": "session",
+                "workspace_id": "workspace",
+                "terminal_status": "completed",
+                "timing": [
+                    "wall_ms": 1200,
+                    "active_ms": 1000,
+                    "first_response_ms": 320,
+                    "model_call_ms_total": 900,
+                    "model_calls": 3,
+                    "input_tokens": 2400,
+                    "output_tokens": 600,
+                    "usage_reported_calls": 3
+                ]
+            ]
+        ]]
+        response["report"] = report
+        let decoded = try EvaluationSnapshot.decode(response, session: "session")
+        let diags = EvaluationInspectorLogic.allDiagnostics(from: decoded.report)
+        XCTAssertEqual(diags.count, 2)
+        XCTAssertEqual(diags[0].source, "Context")
+        XCTAssertEqual(diags[1].source, "Model")
+
+        let agg = EvaluationInspectorLogic.computeAggregateMetrics(runs: decoded.report?.runs ?? [])
+        XCTAssertEqual(agg.totalModelCalls, 3)
+        XCTAssertEqual(agg.totalUsageReportedCalls, 3)
+        XCTAssertEqual(agg.totalInputTokens, 2400)
+        XCTAssertEqual(agg.totalOutputTokens, 600)
+
+        let details = EvaluationSnapshot.PolicyRecord.PolicyDetails(
+            default_model: "m1", after_tool_success: nil, after_tool_error: nil,
+            recovery_model: nil, recovery_after_no_progress_steps: nil,
+            minimum_model_dwell_steps: nil, tool_routes: nil
+        )
+        let pending = EvaluationInspectorLogic.pendingProposals(from: [
+            .init(policy_id: "default", version: 1, status: "active", policy: details, reason: "", proposal: nil, activated_at: nil),
+            .init(policy_id: "default", version: 2, status: "candidate", policy: details, reason: "", proposal: nil, activated_at: nil),
+            .init(policy_id: "default", version: 3, status: "evaluated", policy: details, reason: "", proposal: nil, activated_at: nil),
+            .init(policy_id: "default", version: 4, status: "rejected", policy: details, reason: "", proposal: nil, activated_at: nil),
+        ])
+        XCTAssertEqual(pending.map(\.version), [3, 2])
+    }
 }

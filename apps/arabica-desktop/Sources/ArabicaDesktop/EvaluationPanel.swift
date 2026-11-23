@@ -16,6 +16,7 @@ struct EvaluationPanel: View {
     @State private var selectedTab: BlendInspectorTab = .evaluate
     @State private var selectedPolicyFilter: String = "all"
     @State private var runSelection: EvaluationRunSelection = .all
+    @State private var expandedRunIDs: Set<String> = []
     @State private var confirmingRollbackPolicy: EvaluationSnapshot.PolicyRecord?
     @State private var confirmingAction: (action: String, policy: EvaluationSnapshot.PolicyRecord)?
     @State private var copiedSessionID = false
@@ -115,6 +116,7 @@ struct EvaluationPanel: View {
         .onChange(of: model.sessionID) { _, _ in
             runSelection.selectAll()
             selectedPolicyFilter = "all"
+            expandedRunIDs = []
             copiedSessionID = false
         }
         .confirmationDialog(
@@ -276,7 +278,7 @@ struct EvaluationPanel: View {
                         Text(tab.rawValue)
                             .font(AppFont.sans(11.5, weight: isSelected ? .semibold : .medium))
                             .lineLimit(1)
-                        if tab == .generate, pendingProposal != nil {
+                        if tab == .generate, !pendingProposals.isEmpty {
                             Circle()
                                 .fill(Color.purple)
                                 .frame(width: 5, height: 5)
@@ -310,8 +312,8 @@ struct EvaluationPanel: View {
         model.snapshot?.policies?.first(where: { $0.status.lowercased() == "active" })
     }
 
-    private var pendingProposal: EvaluationSnapshot.PolicyRecord? {
-        model.snapshot?.policies?.first(where: { $0.status == "candidate" || $0.status == "evaluated" })
+    private var pendingProposals: [EvaluationSnapshot.PolicyRecord] {
+        EvaluationInspectorLogic.pendingProposals(from: model.snapshot?.policies)
     }
 
     // MARK: - SECTION 1: EVALUATE
@@ -409,6 +411,9 @@ struct EvaluationPanel: View {
                 }
             }
         }
+
+        // 3. Diagnostics & Worker Status
+        diagnosticsAndWorkerCard
     }
 
     private func extractAvailablePolicies(from runs: [EvaluationSnapshot.Run]) -> [String] {
@@ -427,55 +432,219 @@ struct EvaluationPanel: View {
     @ViewBuilder
     private func runSelectionRow(_ run: EvaluationSnapshot.Run) -> some View {
         let isSelected = runSelection.isSelected(run.id)
-        Button {
-            toggleRunSelection(run.id)
-        } label: {
+        let isExpanded = expandedRunIDs.contains(run.id)
+        VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
-                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                    .font(AppFont.sans(13))
-                    .foregroundStyle(isSelected ? Palette.accent : Palette.subtle)
+                Button {
+                    toggleRunSelection(run.id)
+                } label: {
+                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                        .font(AppFont.sans(13))
+                        .foregroundStyle(isSelected ? Palette.accent : Palette.subtle)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isSelected ? "Deselect run \(String(run.id.prefix(8)))" : "Select run \(String(run.id.prefix(8)))")
 
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 5) {
-                        Text(String(run.id.prefix(8)))
-                            .font(AppFont.code(11.5, weight: .medium))
-                            .foregroundStyle(Palette.ink)
-                        Text(run.snapshot.terminal_status.capitalized)
-                            .font(AppFont.sans(11))
-                            .foregroundStyle(Palette.muted)
-                            .lineLimit(1)
-                        Spacer(minLength: 4)
-                        if let verified = run.acceptance?.verified_success {
-                            statusBadge(verified ? "PASS" : "FAIL", tint: verified ? .green : .red)
+                Button {
+                    withAnimation(.easeInOut(duration: 0.14)) {
+                        if isExpanded {
+                            expandedRunIDs.remove(run.id)
+                        } else {
+                            expandedRunIDs.insert(run.id)
                         }
                     }
-                    HStack(spacing: 8) {
-                        Text(elapsed(run.snapshot.timing.wall_ms))
-                            .font(AppFont.code(10))
-                            .foregroundStyle(Palette.muted)
-                        if let tools = run.snapshot.tools, !tools.isEmpty {
-                            let failed = tools.filter(\.failed).count
-                            Text("\(tools.count) \(tools.count == 1 ? "tool" : "tools")\(failed > 0 ? " · \(failed) err" : "")")
-                                .font(AppFont.sans(10))
-                                .foregroundStyle(failed > 0 ? Color.orange : Palette.muted)
+                } label: {
+                    HStack(spacing: 6) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 5) {
+                                Text(String(run.id.prefix(8)))
+                                    .font(AppFont.code(11.5, weight: .medium))
+                                    .foregroundStyle(Palette.ink)
+                                Text(run.snapshot.terminal_status.capitalized)
+                                    .font(AppFont.sans(11))
+                                    .foregroundStyle(Palette.muted)
+                                    .lineLimit(1)
+                                Spacer(minLength: 4)
+                                if let verified = run.acceptance?.verified_success {
+                                    statusBadge(verified ? "PASS" : "FAIL", tint: verified ? .green : .red)
+                                }
+                            }
+                            HStack(spacing: 8) {
+                                Text(elapsed(run.snapshot.timing.wall_ms))
+                                    .font(AppFont.code(10))
+                                    .foregroundStyle(Palette.muted)
+                                if let tools = run.snapshot.tools, !tools.isEmpty {
+                                    let failed = tools.filter(\.failed).count
+                                    Text("\(tools.count) \(tools.count == 1 ? "tool" : "tools")\(failed > 0 ? " · \(failed) err" : "")")
+                                        .font(AppFont.sans(10))
+                                        .foregroundStyle(failed > 0 ? Color.orange : Palette.muted)
+                                }
+                            }
+                        }
+                        Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                            .font(AppFont.sans(9.5, weight: .semibold))
+                            .foregroundStyle(Palette.subtle)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isExpanded ? "Collapse run details" : "Expand run details")
+            }
+
+            if isExpanded {
+                runDetailBody(run)
+            }
+        }
+        .padding(.vertical, 6)
+        .padding(.horizontal, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            isSelected ? Palette.selectionBg : Palette.raised.opacity(0.5),
+            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .stroke(isSelected ? Palette.accent.opacity(0.35) : Color.clear, lineWidth: 1)
+        )
+    }
+
+    @ViewBuilder
+    private func runDetailBody(_ run: EvaluationSnapshot.Run) -> some View {
+        let timing = run.snapshot.timing
+        VStack(alignment: .leading, spacing: 7) {
+            Divider().overlay(Palette.rule)
+
+            VStack(alignment: .leading, spacing: 3) {
+                policyParamRow("Active / First resp", value: "\(elapsed(timing.active_ms)) / \(elapsed(timing.first_response_ms))", isCode: true)
+                policyParamRow("Model calls", value: "\(timing.model_calls) (\(timing.usage_reported_calls) usage)", isCode: true)
+                policyParamRow("Tokens (in/out)", value: EvaluationInspectorLogic.formatTokens(timing.input_tokens, timing.output_tokens), isCode: true)
+                if timing.runner_ms_total != nil {
+                    policyParamRow("Runner time", value: elapsed(timing.runner_ms_total), isCode: true)
+                }
+            }
+
+            if let acceptance = run.acceptance, !acceptance.results.isEmpty {
+                Divider().overlay(Palette.rule)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Acceptance Criteria")
+                        .font(AppFont.sans(10.5, weight: .semibold))
+                        .foregroundStyle(Palette.ink)
+                    ForEach(acceptance.results) { item in
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(item.criterion_id)
+                                    .font(AppFont.code(10.5))
+                                    .foregroundStyle(Palette.ink)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Spacer(minLength: 4)
+                                statusBadge(item.status, tint: criterionColor(item.status))
+                            }
+                            if let evidence = item.evidence, !evidence.isEmpty {
+                                Text(evidence)
+                                    .font(AppFont.sans(10))
+                                    .foregroundStyle(Palette.muted)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+                }
+            } else {
+                Text("No acceptance criteria recorded for this run.")
+                    .font(AppFont.sans(10))
+                    .foregroundStyle(Palette.muted)
+            }
+
+            if let tools = run.snapshot.tools, !tools.isEmpty {
+                Divider().overlay(Palette.rule)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Observed Tools")
+                        .font(AppFont.sans(10.5, weight: .semibold))
+                        .foregroundStyle(Palette.ink)
+                    ForEach(tools) { tool in
+                        HStack(spacing: 6) {
+                            Text(tool.name)
+                                .font(AppFont.code(10.5))
+                                .foregroundStyle(Palette.ink)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer(minLength: 4)
+                            Text(tool.failed ? "error" : (tool.runner_outcome ?? "ok"))
+                                .font(AppFont.code(10))
+                                .foregroundStyle(tool.failed ? Color.orange : Palette.muted)
                         }
                     }
                 }
             }
-            .padding(.vertical, 6)
-            .padding(.horizontal, 8)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                isSelected ? Palette.selectionBg : Palette.raised.opacity(0.5),
-                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .stroke(isSelected ? Palette.accent.opacity(0.35) : Color.clear, lineWidth: 1)
-            )
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .padding(.top, 2)
+    }
+
+    private func criterionColor(_ status: String) -> Color {
+        let lower = status.lowercased()
+        if lower.contains("pass") { return .green }
+        if lower.contains("fail") { return .red }
+        if lower.contains("unknown") { return .orange }
+        return Palette.muted
+    }
+
+    @ViewBuilder
+    private var diagnosticsAndWorkerCard: some View {
+        let diagnostics = EvaluationInspectorLogic.allDiagnostics(from: model.snapshot?.report)
+        let worker = model.snapshot?.worker_status
+        let checkpoint = model.snapshot?.report?.checkpoint
+
+        if !diagnostics.isEmpty || worker != nil || checkpoint != nil {
+            cardContainer {
+                DisclosureGroup {
+                    VStack(alignment: .leading, spacing: 8) {
+                        if let checkpoint {
+                            policyParamRow("Checkpoint", value: "seq #\(checkpoint.sequence)", isCode: true)
+                        }
+                        if let worker {
+                            policyParamRow(
+                                "Worker",
+                                value: "\(worker.completed) ok · \(worker.failed) err · \(worker.dropped) drop",
+                                isCode: true
+                            )
+                        }
+                        if !diagnostics.isEmpty {
+                            Divider().overlay(Palette.rule)
+                            VStack(alignment: .leading, spacing: 5) {
+                                ForEach(diagnostics) { item in
+                                    HStack(alignment: .top, spacing: 6) {
+                                        Image(systemName: "exclamationmark.circle.fill")
+                                            .font(AppFont.sans(10.5))
+                                            .foregroundStyle(.orange)
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            Text(item.source)
+                                                .font(AppFont.sans(10, weight: .semibold))
+                                                .foregroundStyle(Palette.muted)
+                                            Text(item.diagnostic.explanation)
+                                                .font(AppFont.sans(10.5))
+                                                .foregroundStyle(Palette.ink)
+                                                .fixedSize(horizontal: false, vertical: true)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .padding(.top, 6)
+                } label: {
+                    HStack(spacing: 6) {
+                        Text("Diagnostics & Worker")
+                            .font(AppFont.sans(11.5, weight: .semibold))
+                            .foregroundStyle(Palette.ink)
+                        if !diagnostics.isEmpty {
+                            statusBadge("\(diagnostics.count)", tint: .orange)
+                        }
+                        Spacer(minLength: 4)
+                    }
+                }
+                .tint(Palette.muted)
+            }
+        }
     }
 
     private func toggleRunSelection(_ id: String) {
@@ -577,7 +746,7 @@ struct EvaluationPanel: View {
                     Spacer(minLength: 0)
                 }
 
-                // 2x3 Metric Tiles
+                // 2x4 Metric Tiles
                 LazyVGrid(
                     columns: [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)],
                     spacing: 6
@@ -594,6 +763,11 @@ struct EvaluationPanel: View {
                     metricTile(title: "Model Active", value: elapsed(metrics.totalActiveMs))
                     metricTile(title: "Approval Wait", value: elapsed(metrics.totalApprovalWaitMs))
                     metricTile(title: "Tool Calls", value: "\(toolUsage.values.reduce(0) { $0 + $1.total })")
+                    metricTile(title: "Model Calls", value: "\(metrics.totalModelCalls)")
+                    metricTile(
+                        title: "Tokens (in/out)",
+                        value: EvaluationInspectorLogic.formatTokens(metrics.totalInputTokens, metrics.totalOutputTokens)
+                    )
                 }
 
                 Divider().overlay(Palette.rule)
@@ -747,83 +921,86 @@ struct EvaluationPanel: View {
             }
         }
 
-        if let candidate = pendingProposal {
-            cardContainer {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(alignment: .top) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Proposed Candidate")
-                                .font(AppFont.sans(10.5, weight: .medium))
-                                .foregroundStyle(Palette.muted)
-                            Text("\(candidate.policy_id) v\(candidate.version)")
-                                .font(AppFont.sans(14, weight: .bold))
-                                .foregroundStyle(Palette.ink)
-                                .monospacedDigit()
+        let candidates = pendingProposals
+        if !candidates.isEmpty {
+            ForEach(candidates) { candidate in
+                cardContainer {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(alignment: .top) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(candidates.count > 1 ? "Proposed Candidate (\(candidates.count) pending)" : "Proposed Candidate")
+                                    .font(AppFont.sans(10.5, weight: .medium))
+                                    .foregroundStyle(Palette.muted)
+                                Text("\(candidate.policy_id) v\(candidate.version)")
+                                    .font(AppFont.sans(14, weight: .bold))
+                                    .foregroundStyle(Palette.ink)
+                                    .monospacedDigit()
+                            }
+                            Spacer()
+                            statusBadge(candidate.status)
                         }
-                        Spacer()
-                        statusBadge(candidate.status)
-                    }
 
-                    if let prop = candidate.proposal {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("Rationale & Evidence")
-                                .font(AppFont.sans(11, weight: .semibold))
-                                .foregroundStyle(Palette.ink)
-                            Text(prop.rationale)
-                                .font(AppFont.sans(11.5))
-                                .foregroundStyle(Palette.ink)
-                                .fixedSize(horizontal: false, vertical: true)
+                        if let prop = candidate.proposal {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("Rationale & Evidence")
+                                    .font(AppFont.sans(11, weight: .semibold))
+                                    .foregroundStyle(Palette.ink)
+                                Text(prop.rationale)
+                                    .font(AppFont.sans(11.5))
+                                    .foregroundStyle(Palette.ink)
+                                    .fixedSize(horizontal: false, vertical: true)
 
-                            VStack(alignment: .leading, spacing: 4) {
-                                policyParamRow("Metric", value: humanReadableMetric(prop.evidence.metric))
-                                policyParamRow("Observed", value: prop.evidence.observed_value, isCode: true)
-                                if let tool = prop.evidence.tool_name {
-                                    policyParamRow("Tool", value: tool, isCode: true)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    policyParamRow("Metric", value: humanReadableMetric(prop.evidence.metric))
+                                    policyParamRow("Observed", value: prop.evidence.observed_value, isCode: true)
+                                    if let tool = prop.evidence.tool_name {
+                                        policyParamRow("Tool", value: tool, isCode: true)
+                                    }
                                 }
+                                .padding(.top, 2)
                             }
-                            .padding(.top, 2)
+                            .padding(9)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Palette.raised, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                         }
-                        .padding(9)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Palette.raised, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                    }
 
-                    Divider().overlay(Palette.rule)
+                        Divider().overlay(Palette.rule)
 
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Policy Configuration")
-                            .font(AppFont.sans(11.5, weight: .semibold))
-                            .foregroundStyle(Palette.ink)
-                        policyDetailsList(candidate.policy)
-                    }
-
-                    Divider().overlay(Palette.rule)
-
-                    VStack(spacing: 6) {
-                        Button {
-                            confirmingAction = (action: "quick_apply", policy: candidate)
-                        } label: {
-                            Label("Quick Apply to New Runs", systemImage: "bolt.fill")
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Policy Configuration")
                                 .font(AppFont.sans(11.5, weight: .semibold))
-                                .frame(maxWidth: .infinity)
+                                .foregroundStyle(Palette.ink)
+                            policyDetailsList(candidate.policy)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.purple)
-                        .controlSize(.small)
-                        .disabled(model.isMutating)
 
-                        Button {
-                            selectedTab = .update
-                        } label: {
-                            HStack(spacing: 4) {
-                                Text("Review in Policies")
-                                Image(systemName: "arrow.right")
+                        Divider().overlay(Palette.rule)
+
+                        VStack(spacing: 6) {
+                            Button {
+                                confirmingAction = (action: "quick_apply", policy: candidate)
+                            } label: {
+                                Label("Quick Apply to New Runs", systemImage: "bolt.fill")
+                                    .font(AppFont.sans(11.5, weight: .semibold))
+                                    .frame(maxWidth: .infinity)
                             }
-                            .font(AppFont.sans(11.5, weight: .medium))
-                            .frame(maxWidth: .infinity)
+                            .buttonStyle(.borderedProminent)
+                            .tint(.purple)
+                            .controlSize(.small)
+                            .disabled(model.isMutating)
+
+                            Button {
+                                selectedTab = .update
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Text("Review in Policies")
+                                    Image(systemName: "arrow.right")
+                                }
+                                .font(AppFont.sans(11.5, weight: .medium))
+                                .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
                     }
                 }
             }

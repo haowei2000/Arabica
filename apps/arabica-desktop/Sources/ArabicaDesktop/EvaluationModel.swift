@@ -109,10 +109,42 @@ struct EvaluationSnapshot: Decodable, Equatable, Sendable {
         let wall_ms: UInt64?
         let approval_wait_ms: UInt64?
         let active_ms: UInt64?
+        let first_response_ms: UInt64?
         let model_call_ms_total: UInt64
         let runner_ms_total: UInt64?
         let model_calls: UInt64
+        let input_tokens: UInt64?
+        let output_tokens: UInt64?
+        let incomplete_tool_calls: UInt64?
         let usage_reported_calls: UInt64
+
+        init(
+            queue_ms: UInt64? = nil,
+            wall_ms: UInt64? = nil,
+            approval_wait_ms: UInt64? = nil,
+            active_ms: UInt64? = nil,
+            first_response_ms: UInt64? = nil,
+            model_call_ms_total: UInt64,
+            runner_ms_total: UInt64? = nil,
+            model_calls: UInt64,
+            input_tokens: UInt64? = nil,
+            output_tokens: UInt64? = nil,
+            incomplete_tool_calls: UInt64? = nil,
+            usage_reported_calls: UInt64
+        ) {
+            self.queue_ms = queue_ms
+            self.wall_ms = wall_ms
+            self.approval_wait_ms = approval_wait_ms
+            self.active_ms = active_ms
+            self.first_response_ms = first_response_ms
+            self.model_call_ms_total = model_call_ms_total
+            self.runner_ms_total = runner_ms_total
+            self.model_calls = model_calls
+            self.input_tokens = input_tokens
+            self.output_tokens = output_tokens
+            self.incomplete_tool_calls = incomplete_tool_calls
+            self.usage_reported_calls = usage_reported_calls
+        }
     }
     struct Acceptance: Decodable, Equatable, Sendable {
         let task_id: String?
@@ -409,6 +441,17 @@ struct RunAggregateMetrics: Equatable {
     let totalWallMs: UInt64?
     let totalActiveMs: UInt64?
     let totalApprovalWaitMs: UInt64?
+    let totalRunnerMs: UInt64?
+    let totalModelCalls: UInt64
+    let totalUsageReportedCalls: UInt64
+    let totalInputTokens: UInt64?
+    let totalOutputTokens: UInt64?
+}
+
+struct EvaluationDiagnosticItem: Equatable, Identifiable {
+    let id: String
+    let source: String
+    let diagnostic: EvaluationSnapshot.Diagnostic
 }
 
 enum EvaluationInspectorLogic {
@@ -456,6 +499,9 @@ enum EvaluationInspectorLogic {
         let wallValues = runs.compactMap { $0.snapshot.timing.wall_ms }
         let activeValues = runs.compactMap { $0.snapshot.timing.active_ms }
         let waitValues = runs.compactMap { $0.snapshot.timing.approval_wait_ms }
+        let runnerValues = runs.compactMap { $0.snapshot.timing.runner_ms_total }
+        let inputTokenValues = runs.compactMap { $0.snapshot.timing.input_tokens }
+        let outputTokenValues = runs.compactMap { $0.snapshot.timing.output_tokens }
 
         return RunAggregateMetrics(
             totalRuns: totalRuns,
@@ -467,7 +513,12 @@ enum EvaluationInspectorLogic {
             scoreState: scoreState,
             totalWallMs: wallValues.isEmpty ? nil : wallValues.reduce(0, +),
             totalActiveMs: activeValues.isEmpty ? nil : activeValues.reduce(0, +),
-            totalApprovalWaitMs: waitValues.isEmpty ? nil : waitValues.reduce(0, +)
+            totalApprovalWaitMs: waitValues.isEmpty ? nil : waitValues.reduce(0, +),
+            totalRunnerMs: runnerValues.isEmpty ? nil : runnerValues.reduce(0, +),
+            totalModelCalls: runs.reduce(0) { $0 + $1.snapshot.timing.model_calls },
+            totalUsageReportedCalls: runs.reduce(0) { $0 + $1.snapshot.timing.usage_reported_calls },
+            totalInputTokens: inputTokenValues.isEmpty ? nil : inputTokenValues.reduce(0, +),
+            totalOutputTokens: outputTokenValues.isEmpty ? nil : outputTokenValues.reduce(0, +)
         )
     }
 
@@ -484,7 +535,47 @@ enum EvaluationInspectorLogic {
             .max(by: { $0.version < $1.version })
     }
 
+    static func pendingProposals(
+        from policies: [EvaluationSnapshot.PolicyRecord]?
+    ) -> [EvaluationSnapshot.PolicyRecord] {
+        (policies ?? [])
+            .filter { $0.status == "candidate" || $0.status == "evaluated" }
+            .sorted { lhs, rhs in
+                if lhs.version != rhs.version { return lhs.version > rhs.version }
+                return lhs.policy_id < rhs.policy_id
+            }
+    }
+
+    static func allDiagnostics(from report: EvaluationSnapshot.Report?) -> [EvaluationDiagnosticItem] {
+        guard let report else { return [] }
+        var items: [EvaluationDiagnosticItem] = []
+        for (idx, diag) in report.context.data.diagnostics.enumerated() {
+            items.append(EvaluationDiagnosticItem(id: "context-\(idx)-\(diag.type)", source: "Context", diagnostic: diag))
+        }
+        for (idx, diag) in report.model.data.diagnostics.enumerated() {
+            items.append(EvaluationDiagnosticItem(id: "model-\(idx)-\(diag.type)", source: "Model", diagnostic: diag))
+        }
+        return items
+    }
+
     static func formatElapsed(_ value: UInt64?) -> String {
         value.map { String(format: "%.2f s", Double($0) / 1000) } ?? "—"
+    }
+
+    static func formatCount(_ count: UInt64) -> String {
+        if count >= 1_000_000 {
+            return String(format: "%.1fM", Double(count) / 1_000_000)
+        }
+        if count >= 1_000 {
+            return String(format: "%.1fk", Double(count) / 1_000)
+        }
+        return "\(count)"
+    }
+
+    static func formatTokens(_ input: UInt64?, _ output: UInt64?) -> String {
+        guard input != nil || output != nil else { return "—" }
+        let inText = input.map(formatCount) ?? "—"
+        let outText = output.map(formatCount) ?? "—"
+        return "\(inText) / \(outText)"
     }
 }
