@@ -190,6 +190,8 @@ final class EvaluationModel: ObservableObject {
     @Published private(set) var sessionID: String?
     @Published private(set) var snapshot: EvaluationSnapshot?
     @Published private(set) var isRequesting = false
+    @Published private(set) var isPolling = false
+    @Published private(set) var isMutating = false
     @Published private(set) var message: String?
     @Published private(set) var error: String?
     @Published private(set) var queriedAt: Date?
@@ -214,30 +216,63 @@ final class EvaluationModel: ObservableObject {
         sessionID = id
         snapshot = id.flatMap { cache[$0] }
         isRequesting = false
+        isPolling = false
+        isMutating = false
         error = nil
         message = nil
         queriedAt = nil
     }
-    func load(refresh: Bool = false) async {
-        guard supported, !isRequesting, let session = sessionID, let request else { return }
+    func dismissMessage() {
+        message = nil
+    }
+    private func mergeSnapshot(_ next: EvaluationSnapshot, for session: String) {
+        // An absent cache entry during worker activity must not erase a report.
+        if next.report != nil || snapshot?.report == nil {
+            snapshot = next
+            cache[session] = next
+        } else if let previous = snapshot {
+            let merged = EvaluationSnapshot(
+                schema_version: next.schema_version,
+                session_id: next.session_id,
+                workspace_id: next.workspace_id,
+                worker_status: next.worker_status,
+                refresh_accepted: next.refresh_accepted,
+                report: previous.report,
+                policies: next.policies ?? previous.policies
+            )
+            snapshot = merged
+            cache[session] = merged
+        }
+    }
+    func load(refresh: Bool = false, silent: Bool = false) async {
+        guard supported, let session = sessionID, let request else { return }
+        if silent {
+            guard !isPolling, !isRequesting, !isMutating else { return }
+        } else {
+            guard !isRequesting else { return }
+        }
         let scope = generation
-        isRequesting = true
-        error = nil
-        defer { if generation == scope { isRequesting = false } }
+        if silent {
+            isPolling = true
+        } else {
+            isRequesting = true
+            error = nil
+        }
+        defer {
+            if generation == scope {
+                if silent {
+                    isPolling = false
+                } else {
+                    isRequesting = false
+                }
+            }
+        }
         do {
             let response = try await request(refresh ? "_arabica/evaluation/refresh" : "_arabica/evaluation/get", ["sessionId": session])
             guard generation == scope, !Task.isCancelled else { return }
             let next = try EvaluationSnapshot.decode(response, session: session)
-            // An absent cache entry during worker activity must not erase a report.
-            if next.report != nil || snapshot?.report == nil {
-                snapshot = next
-                cache[session] = next
-            } else if let previous = snapshot {
-                snapshot = EvaluationSnapshot(schema_version: next.schema_version, session_id: next.session_id,
-                    workspace_id: next.workspace_id, worker_status: next.worker_status,
-                    refresh_accepted: next.refresh_accepted, report: previous.report,
-                    policies: next.policies ?? previous.policies)
-            }
+            mergeSnapshot(next, for: session)
+            error = nil
             queriedAt = Date()
             if refresh {
                 message = next.refresh_accepted == true
@@ -263,8 +298,9 @@ final class EvaluationModel: ObservableObject {
 
     func quickApplyPolicy(policyId: String, version: UInt64) async {
         await approvePolicy(policyId: policyId, version: version)
+        guard error == nil else { return }
+        await activatePolicy(policyId: policyId, version: version)
         if error == nil {
-            await activatePolicy(policyId: policyId, version: version)
             message = "Policy \(policyId) v\(version) activated for new sessions."
         }
     }
@@ -283,11 +319,11 @@ final class EvaluationModel: ObservableObject {
         version: UInt64? = nil,
         targetVersion: UInt64? = nil
     ) async {
-        guard supported, !isRequesting, let session = sessionID, let request else { return }
+        guard supported, !isMutating, let session = sessionID, let request else { return }
         let scope = generation
-        isRequesting = true
+        isMutating = true
         error = nil
-        defer { if generation == scope { isRequesting = false } }
+        defer { if generation == scope { isMutating = false } }
         do {
             var params: [String: Any] = ["sessionId": session, "action": action]
             if let policyId { params["policyId"] = policyId }
@@ -296,8 +332,7 @@ final class EvaluationModel: ObservableObject {
             let response = try await request("_arabica/evaluation/policy/action", params)
             guard generation == scope, !Task.isCancelled else { return }
             let next = try EvaluationSnapshot.decode(response, session: session)
-            snapshot = next
-            cache[session] = next
+            mergeSnapshot(next, for: session)
             queriedAt = Date()
             message = "Policy \(action) completed."
         } catch {
@@ -307,10 +342,149 @@ final class EvaluationModel: ObservableObject {
     }
 
     func poll() async {
-        await load()
+        await load(refresh: false, silent: true)
         while !Task.isCancelled {
             do { try await Task.sleep(for: .seconds(5)) } catch { return }
-            await load()
+            await load(refresh: false, silent: true)
         }
+    }
+}
+
+enum EvaluationRunSelection: Equatable {
+    case all
+    case custom(Set<String>)
+
+    func isSelected(_ id: String) -> Bool {
+        switch self {
+        case .all: return true
+        case .custom(let ids): return ids.contains(id)
+        }
+    }
+
+    mutating func selectAll() {
+        self = .all
+    }
+
+    mutating func clear() {
+        self = .custom([])
+    }
+
+    mutating func toggle(_ id: String, among allIDs: [String]) {
+        switch self {
+        case .all:
+            var remaining = Set(allIDs)
+            remaining.remove(id)
+            self = .custom(remaining)
+        case .custom(var ids):
+            if ids.contains(id) {
+                ids.remove(id)
+            } else {
+                ids.insert(id)
+            }
+            self = .custom(ids)
+        }
+    }
+
+    func selectedRuns(from runs: [EvaluationSnapshot.Run]) -> [EvaluationSnapshot.Run] {
+        switch self {
+        case .all: return runs
+        case .custom(let ids): return runs.filter { ids.contains($0.id) }
+        }
+    }
+}
+
+enum EvaluationScoreState: Equatable {
+    case unverified
+    case scored(rate: Double)
+}
+
+struct RunAggregateMetrics: Equatable {
+    let totalRuns: Int
+    let completedRuns: Int
+    let scoredRuns: Int
+    let passedRuns: Int
+    let totalCriteria: Int
+    let passedCriteria: Int
+    let scoreState: EvaluationScoreState
+    let totalWallMs: UInt64?
+    let totalActiveMs: UInt64?
+    let totalApprovalWaitMs: UInt64?
+}
+
+enum EvaluationInspectorLogic {
+    static func availablePolicyFingerprints(from runs: [EvaluationSnapshot.Run]) -> [String] {
+        var set = Set<String>()
+        for run in runs {
+            for fp in run.snapshot.policy_fingerprints ?? [] where !fp.isEmpty {
+                set.insert(fp)
+            }
+        }
+        return Array(set).sorted()
+    }
+
+    static func filterRuns(_ runs: [EvaluationSnapshot.Run], policyFilter: String) -> [EvaluationSnapshot.Run] {
+        if policyFilter == "all" {
+            return runs
+        }
+        return runs.filter { run in
+            guard let fps = run.snapshot.policy_fingerprints, !fps.isEmpty else {
+                return false
+            }
+            return fps.contains(policyFilter)
+        }
+    }
+
+    static func computeAggregateMetrics(runs: [EvaluationSnapshot.Run]) -> RunAggregateMetrics {
+        let totalRuns = runs.count
+        let completedRuns = runs.filter { $0.snapshot.terminal_status.lowercased() == "completed" }.count
+        let scoredRuns = runs.filter { $0.acceptance?.verified_success != nil }.count
+        let passedRuns = runs.filter { $0.acceptance?.verified_success == true }.count
+        let totalCriteria = runs.reduce(0) { $0 + ($1.acceptance?.results.count ?? 0) }
+        let passedCriteria = runs.reduce(0) { sum, run in
+            sum + (run.acceptance?.results.filter { $0.status.lowercased().contains("pass") }.count ?? 0)
+        }
+
+        let scoreState: EvaluationScoreState
+        if totalCriteria > 0 {
+            scoreState = .scored(rate: Double(passedCriteria) / Double(totalCriteria))
+        } else if scoredRuns > 0 {
+            scoreState = .scored(rate: Double(passedRuns) / Double(scoredRuns))
+        } else {
+            scoreState = .unverified
+        }
+
+        let wallValues = runs.compactMap { $0.snapshot.timing.wall_ms }
+        let activeValues = runs.compactMap { $0.snapshot.timing.active_ms }
+        let waitValues = runs.compactMap { $0.snapshot.timing.approval_wait_ms }
+
+        return RunAggregateMetrics(
+            totalRuns: totalRuns,
+            completedRuns: completedRuns,
+            scoredRuns: scoredRuns,
+            passedRuns: passedRuns,
+            totalCriteria: totalCriteria,
+            passedCriteria: passedCriteria,
+            scoreState: scoreState,
+            totalWallMs: wallValues.isEmpty ? nil : wallValues.reduce(0, +),
+            totalActiveMs: activeValues.isEmpty ? nil : activeValues.reduce(0, +),
+            totalApprovalWaitMs: waitValues.isEmpty ? nil : waitValues.reduce(0, +)
+        )
+    }
+
+    static func rollbackTarget(
+        for active: EvaluationSnapshot.PolicyRecord,
+        in policies: [EvaluationSnapshot.PolicyRecord]
+    ) -> EvaluationSnapshot.PolicyRecord? {
+        policies
+            .filter {
+                $0.policy_id == active.policy_id
+                    && $0.version < active.version
+                    && ($0.status == "retired" || $0.status == "approved")
+            }
+            .max(by: { $0.version < $1.version })
+    }
+
+    static func formatElapsed(_ value: UInt64?) -> String {
+        value.map { String(format: "%.2f s", Double($0) / 1000) } ?? "—"
     }
 }

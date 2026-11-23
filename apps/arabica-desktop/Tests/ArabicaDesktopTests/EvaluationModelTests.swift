@@ -257,4 +257,169 @@ final class EvaluationModelTests: XCTestCase {
         XCTAssertFalse(selection.isSelected("run-1"))
         XCTAssertTrue(selection.isSelected("run-2"))
     }
+
+    func testUnverifiedRunsReportUnverifiedScoreAndPreserveMissingDurations() {
+        let unverifiedRun = EvaluationSnapshot.Run(
+            snapshot: .init(
+                run_id: "r1",
+                session_id: "session",
+                workspace_id: "workspace",
+                terminal_status: "completed",
+                timing: .init(
+                    queue_ms: nil,
+                    wall_ms: nil,
+                    approval_wait_ms: nil,
+                    active_ms: nil,
+                    model_call_ms_total: 100,
+                    runner_ms_total: nil,
+                    model_calls: 1,
+                    usage_reported_calls: 1
+                ),
+                tools: nil,
+                policy_fingerprints: ["fp-aaa111222333"]
+            ),
+            acceptance: nil
+        )
+        let metrics = EvaluationInspectorLogic.computeAggregateMetrics(runs: [unverifiedRun])
+        XCTAssertEqual(metrics.scoreState, .unverified)
+        XCTAssertEqual(metrics.completedRuns, 1)
+        XCTAssertEqual(metrics.scoredRuns, 0)
+        XCTAssertNil(metrics.totalWallMs)
+        XCTAssertNil(metrics.totalActiveMs)
+        XCTAssertNil(metrics.totalApprovalWaitMs)
+        XCTAssertEqual(EvaluationInspectorLogic.formatElapsed(nil), "—")
+        XCTAssertEqual(EvaluationInspectorLogic.formatElapsed(1250), "1.25 s")
+
+        let scoredRun = EvaluationSnapshot.Run(
+            snapshot: .init(
+                run_id: "r2",
+                session_id: "session",
+                workspace_id: "workspace",
+                terminal_status: "completed",
+                timing: .init(
+                    queue_ms: nil,
+                    wall_ms: 2000,
+                    approval_wait_ms: 500,
+                    active_ms: 1500,
+                    model_call_ms_total: 800,
+                    runner_ms_total: nil,
+                    model_calls: 2,
+                    usage_reported_calls: 2
+                ),
+                tools: nil,
+                policy_fingerprints: ["fp-bbb444555666"]
+            ),
+            acceptance: .init(task_id: "t1", completion_bps: 10000, coverage_bps: 10000, verified_success: true, results: [])
+        )
+        let mixed = EvaluationInspectorLogic.computeAggregateMetrics(runs: [unverifiedRun, scoredRun])
+        XCTAssertEqual(mixed.scoreState, .scored(rate: 1.0))
+        XCTAssertEqual(mixed.scoredRuns, 1)
+        XCTAssertEqual(mixed.passedRuns, 1)
+        XCTAssertEqual(mixed.totalWallMs, 2000)
+        XCTAssertEqual(mixed.totalActiveMs, 1500)
+        XCTAssertEqual(mixed.totalApprovalWaitMs, 500)
+    }
+
+    func testPolicyFingerprintFilterMatchesExactFingerprints() {
+        let timing = EvaluationSnapshot.Timing(
+            queue_ms: nil, wall_ms: 100, approval_wait_ms: nil, active_ms: 100,
+            model_call_ms_total: 50, runner_ms_total: nil, model_calls: 1, usage_reported_calls: 1
+        )
+        let r1 = EvaluationSnapshot.Run(
+            snapshot: .init(
+                run_id: "r1", session_id: "s", workspace_id: "w", terminal_status: "completed",
+                timing: timing, tools: nil, policy_fingerprints: ["abcdef0123456789"]
+            ),
+            acceptance: nil
+        )
+        let r2 = EvaluationSnapshot.Run(
+            snapshot: .init(
+                run_id: "r2", session_id: "s", workspace_id: "w", terminal_status: "completed",
+                timing: timing, tools: nil, policy_fingerprints: ["fedcba9876543210"]
+            ),
+            acceptance: nil
+        )
+        let available = EvaluationInspectorLogic.availablePolicyFingerprints(from: [r1, r2])
+        XCTAssertEqual(available, ["abcdef0123456789", "fedcba9876543210"])
+        XCTAssertEqual(EvaluationInspectorLogic.filterRuns([r1, r2], policyFilter: "all").map(\.id), ["r1", "r2"])
+        XCTAssertEqual(EvaluationInspectorLogic.filterRuns([r1, r2], policyFilter: "abcdef0123456789").map(\.id), ["r1"])
+    }
+
+    func testRollbackTargetSelectsHighestPreviousVersionOfSamePolicy() {
+        let details = EvaluationSnapshot.PolicyRecord.PolicyDetails(
+            default_model: "m1", after_tool_success: nil, after_tool_error: nil,
+            recovery_model: nil, recovery_after_no_progress_steps: nil,
+            minimum_model_dwell_steps: nil, tool_routes: nil
+        )
+        let active = EvaluationSnapshot.PolicyRecord(
+            policy_id: "default", version: 4, status: "active", policy: details,
+            reason: "", proposal: nil, activated_at: nil
+        )
+        let policies = [
+            EvaluationSnapshot.PolicyRecord(policy_id: "default", version: 1, status: "retired", policy: details, reason: "", proposal: nil, activated_at: nil),
+            EvaluationSnapshot.PolicyRecord(policy_id: "other", version: 3, status: "retired", policy: details, reason: "", proposal: nil, activated_at: nil),
+            EvaluationSnapshot.PolicyRecord(policy_id: "default", version: 2, status: "retired", policy: details, reason: "", proposal: nil, activated_at: nil),
+            EvaluationSnapshot.PolicyRecord(policy_id: "default", version: 3, status: "rejected", policy: details, reason: "", proposal: nil, activated_at: nil),
+            active,
+        ]
+        let target = EvaluationInspectorLogic.rollbackTarget(for: active, in: policies)
+        XCTAssertEqual(target?.policy_id, "default")
+        XCTAssertEqual(target?.version, 2)
+    }
+
+    func testQuickApplyFailureDoesNotOverwriteMessageAndActionPreservesCachedReport() async {
+        let model = EvaluationModel()
+        var call = 0
+        model.connect(supported: true) { method, params in
+            call += 1
+            if method == "_arabica/evaluation/get" {
+                return self.view(report: true)
+            }
+            if params["action"] as? String == "approve" {
+                return self.view(report: false)
+            }
+            throw ACPError.remote("activate failed")
+        }
+        model.select("session")
+        await model.load()
+        XCTAssertEqual(model.snapshot?.report?.checkpoint.sequence, 42)
+
+        await model.quickApplyPolicy(policyId: "default", version: 2)
+        XCTAssertEqual(model.snapshot?.report?.checkpoint.sequence, 42)
+        XCTAssertNotNil(model.error)
+        XCTAssertNotEqual(model.message, "Policy default v2 activated for new sessions.")
+
+        model.dismissMessage()
+        XCTAssertNil(model.message)
+    }
+
+    func testSilentPollingDoesNotBlockConcurrentPolicyAction() async {
+        let model = EvaluationModel()
+        var pollContinuation: CheckedContinuation<[String: Any], Error>?
+        var actionCalled = false
+
+        model.connect(supported: true) { method, _ in
+            if method == "_arabica/evaluation/get" {
+                return try await withCheckedThrowingContinuation { pollContinuation = $0 }
+            }
+            actionCalled = true
+            return self.view(report: true)
+        }
+        model.select("session")
+
+        let pollTask = Task { await model.load(refresh: false, silent: true) }
+        while pollContinuation == nil { await Task.yield() }
+
+        XCTAssertTrue(model.isPolling)
+        XCTAssertFalse(model.isRequesting)
+        XCTAssertFalse(model.isMutating)
+
+        await model.approvePolicy(policyId: "default", version: 2)
+        XCTAssertTrue(actionCalled)
+        XCTAssertFalse(model.isMutating)
+
+        pollContinuation?.resume(returning: view(report: true))
+        await pollTask.value
+        XCTAssertFalse(model.isPolling)
+    }
 }

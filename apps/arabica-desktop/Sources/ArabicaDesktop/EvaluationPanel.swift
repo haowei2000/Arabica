@@ -9,49 +9,6 @@ enum BlendInspectorTab: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-enum EvaluationRunSelection: Equatable {
-    case all
-    case custom(Set<String>)
-
-    func isSelected(_ id: String) -> Bool {
-        switch self {
-        case .all: return true
-        case .custom(let ids): return ids.contains(id)
-        }
-    }
-
-    mutating func selectAll() {
-        self = .all
-    }
-
-    mutating func clear() {
-        self = .custom([])
-    }
-
-    mutating func toggle(_ id: String, among allIDs: [String]) {
-        switch self {
-        case .all:
-            var remaining = Set(allIDs)
-            remaining.remove(id)
-            self = .custom(remaining)
-        case .custom(var ids):
-            if ids.contains(id) {
-                ids.remove(id)
-            } else {
-                ids.insert(id)
-            }
-            self = .custom(ids)
-        }
-    }
-
-    func selectedRuns(from runs: [EvaluationSnapshot.Run]) -> [EvaluationSnapshot.Run] {
-        switch self {
-        case .all: return runs
-        case .custom(let ids): return runs.filter { ids.contains($0.id) }
-        }
-    }
-}
-
 struct EvaluationPanel: View {
     @ObservedObject var model: EvaluationModel
     @ObservedObject private var theme = ThemeManager.shared
@@ -92,7 +49,8 @@ struct EvaluationPanel: View {
                             banner(
                                 icon: "info.circle.fill",
                                 iconColor: Palette.accent,
-                                text: message
+                                text: message,
+                                onDismiss: { model.dismissMessage() }
                             )
                         }
 
@@ -404,8 +362,8 @@ struct EvaluationPanel: View {
                     if !availablePolicies.isEmpty {
                         Picker("Policy Filter", selection: $selectedPolicyFilter) {
                             Text("All Policies").tag("all")
-                            ForEach(availablePolicies, id: \.self) { policy in
-                                Text(policy).tag(policy)
+                            ForEach(availablePolicies, id: \.self) { fp in
+                                Text(String(fp.prefix(12))).tag(fp)
                             }
                         }
                         .pickerStyle(.menu)
@@ -454,33 +412,12 @@ struct EvaluationPanel: View {
     }
 
     private func extractAvailablePolicies(from runs: [EvaluationSnapshot.Run]) -> [String] {
-        var set = Set<String>()
-        if let policies = model.snapshot?.policies {
-            for p in policies {
-                set.insert("\(p.policy_id) v\(p.version)")
-            }
-        }
-        for run in runs {
-            if let fps = run.snapshot.policy_fingerprints {
-                for fp in fps {
-                    set.insert(String(fp.prefix(12)))
-                }
-            }
-        }
-        return Array(set).sorted()
+        EvaluationInspectorLogic.availablePolicyFingerprints(from: runs)
     }
 
     private var filteredRuns: [EvaluationSnapshot.Run] {
         guard let runs = model.snapshot?.report?.runs else { return [] }
-        if selectedPolicyFilter == "all" {
-            return runs
-        }
-        return runs.filter { run in
-            guard let fps = run.snapshot.policy_fingerprints, !fps.isEmpty else {
-                return false
-            }
-            return fps.contains(where: { $0.hasPrefix(selectedPolicyFilter) || selectedPolicyFilter.contains($0.prefix(8)) })
-        }
+        return EvaluationInspectorLogic.filterRuns(runs, policyFilter: selectedPolicyFilter)
     }
 
     private var effectiveEvaluatedRuns: [EvaluationSnapshot.Run] {
@@ -550,38 +487,8 @@ struct EvaluationPanel: View {
         var errors: Int
     }
 
-    struct RunAggregateMetrics {
-        let totalRuns: Int
-        let passedRuns: Int
-        let totalCriteria: Int
-        let passedCriteria: Int
-        let scoreRate: Double
-        let totalWallMs: UInt64
-        let totalActiveMs: UInt64
-        let totalApprovalWaitMs: UInt64
-    }
-
     private func computeAggregateMetrics(runs: [EvaluationSnapshot.Run]) -> RunAggregateMetrics {
-        let totalRuns = runs.count
-        let passedRuns = runs.filter { $0.acceptance?.verified_success == true }.count
-        let totalCriteria = runs.reduce(0) { $0 + ($1.acceptance?.results.count ?? 0) }
-        let passedCriteria = runs.reduce(0) { sum, run in
-            sum + (run.acceptance?.results.filter { $0.status.lowercased().contains("pass") }.count ?? 0)
-        }
-        let scoreRate = totalCriteria > 0 ? Double(passedCriteria) / Double(totalCriteria) : (totalRuns > 0 ? Double(passedRuns) / Double(totalRuns) : 1.0)
-        let totalWallMs: UInt64 = runs.reduce(0) { $0 + ($1.snapshot.timing.wall_ms ?? 0) }
-        let totalActiveMs: UInt64 = runs.reduce(0) { $0 + ($1.snapshot.timing.active_ms ?? 0) }
-        let totalApprovalWaitMs: UInt64 = runs.reduce(0) { $0 + ($1.snapshot.timing.approval_wait_ms ?? 0) }
-        return RunAggregateMetrics(
-            totalRuns: totalRuns,
-            passedRuns: passedRuns,
-            totalCriteria: totalCriteria,
-            passedCriteria: passedCriteria,
-            scoreRate: scoreRate,
-            totalWallMs: totalWallMs,
-            totalActiveMs: totalActiveMs,
-            totalApprovalWaitMs: totalApprovalWaitMs
-        )
+        EvaluationInspectorLogic.computeAggregateMetrics(runs: runs)
     }
 
     private func computeToolDiagnostics(runs: [EvaluationSnapshot.Run]) -> [String: ToolDiagnosticSummary] {
@@ -606,8 +513,34 @@ struct EvaluationPanel: View {
         let runs = effectiveEvaluatedRuns
         let metrics = computeAggregateMetrics(runs: runs)
         let toolUsage = computeToolDiagnostics(runs: runs)
-        let scoreColor: Color = metrics.scoreRate >= 0.8 ? .green : (metrics.scoreRate >= 0.5 ? .orange : .red)
-        let scoreLabel = metrics.scoreRate >= 0.8 ? "EXCELLENT" : (metrics.scoreRate >= 0.5 ? "MARGINAL" : "NEEDS REPAIR")
+        let scoreColor: Color = {
+            switch metrics.scoreState {
+            case .unverified:
+                return Palette.muted
+            case .scored(let rate):
+                return rate >= 0.8 ? .green : (rate >= 0.5 ? .orange : .red)
+            }
+        }()
+        let scoreLabel: String = {
+            switch metrics.scoreState {
+            case .unverified:
+                return "UNVERIFIED"
+            case .scored(let rate):
+                return rate >= 0.8 ? "EXCELLENT" : (rate >= 0.5 ? "MARGINAL" : "NEEDS REPAIR")
+            }
+        }()
+        let ringProgress: CGFloat = {
+            switch metrics.scoreState {
+            case .unverified: return 0
+            case .scored(let rate): return CGFloat(max(0, min(1, rate)))
+            }
+        }()
+        let ringText: String = {
+            switch metrics.scoreState {
+            case .unverified: return "—"
+            case .scored(let rate): return String(format: "%.0f%%", rate * 100)
+            }
+        }()
 
         cardContainer {
             VStack(alignment: .leading, spacing: 12) {
@@ -617,10 +550,10 @@ struct EvaluationPanel: View {
                         Circle()
                             .stroke(Palette.rule, lineWidth: 4.5)
                         Circle()
-                            .trim(from: 0, to: CGFloat(max(0, min(1, metrics.scoreRate))))
+                            .trim(from: 0, to: ringProgress)
                             .stroke(scoreColor, style: StrokeStyle(lineWidth: 4.5, lineCap: .round))
                             .rotationEffect(.degrees(-90))
-                        Text(String(format: "%.0f%%", metrics.scoreRate * 100))
+                        Text(ringText)
                             .font(AppFont.code(11.5, weight: .bold))
                             .foregroundStyle(Palette.ink)
                     }
@@ -633,7 +566,11 @@ struct EvaluationPanel: View {
                                 .foregroundStyle(Palette.ink)
                             statusBadge(scoreLabel, tint: scoreColor)
                         }
-                        Text("Aggregated across \(metrics.totalRuns) \(metrics.totalRuns == 1 ? "turn" : "turns")")
+                        Text(
+                            metrics.scoreState == .unverified
+                                ? "\(metrics.completedRuns)/\(metrics.totalRuns) completed · no acceptance checks"
+                                : "Aggregated across \(metrics.totalRuns) \(metrics.totalRuns == 1 ? "turn" : "turns")"
+                        )
                             .font(AppFont.sans(11))
                             .foregroundStyle(Palette.muted)
                     }
@@ -645,8 +582,14 @@ struct EvaluationPanel: View {
                     columns: [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)],
                     spacing: 6
                 ) {
-                    metricTile(title: "Verified Runs", value: "\(metrics.passedRuns)/\(metrics.totalRuns)")
-                    metricTile(title: "Criteria Passed", value: "\(metrics.passedCriteria)/\(metrics.totalCriteria)")
+                    metricTile(
+                        title: "Verified Runs",
+                        value: metrics.scoredRuns > 0 ? "\(metrics.passedRuns)/\(metrics.scoredRuns)" : "—"
+                    )
+                    metricTile(
+                        title: "Criteria Passed",
+                        value: metrics.totalCriteria > 0 ? "\(metrics.passedCriteria)/\(metrics.totalCriteria)" : "—"
+                    )
                     metricTile(title: "Wall Time", value: elapsed(metrics.totalWallMs))
                     metricTile(title: "Model Active", value: elapsed(metrics.totalActiveMs))
                     metricTile(title: "Approval Wait", value: elapsed(metrics.totalApprovalWaitMs))
@@ -743,7 +686,7 @@ struct EvaluationPanel: View {
                     .buttonStyle(.borderedProminent)
                     .tint(.purple)
                     .controlSize(.small)
-                    .disabled(model.isRequesting)
+                    .disabled(model.isMutating)
                 }
             }
         }
@@ -786,12 +729,12 @@ struct EvaluationPanel: View {
                     Task { await model.proposePolicy() }
                 } label: {
                     HStack(spacing: 6) {
-                        if model.isRequesting {
+                        if model.isMutating {
                             ProgressView().controlSize(.mini)
                         } else {
                             Image(systemName: "sparkles")
                         }
-                        Text(model.isRequesting ? "Proposing Candidate…" : "Propose Candidate")
+                        Text(model.isMutating ? "Proposing Candidate…" : "Propose Candidate")
                     }
                     .font(AppFont.sans(11.5, weight: .semibold))
                     .frame(maxWidth: .infinity)
@@ -800,7 +743,7 @@ struct EvaluationPanel: View {
                 .buttonStyle(.borderedProminent)
                 .tint(.purple)
                 .controlSize(.small)
-                .disabled(model.isRequesting)
+                .disabled(model.isMutating)
             }
         }
 
@@ -867,7 +810,7 @@ struct EvaluationPanel: View {
                         .buttonStyle(.borderedProminent)
                         .tint(.purple)
                         .controlSize(.small)
-                        .disabled(model.isRequesting)
+                        .disabled(model.isMutating)
 
                         Button {
                             selectedTab = .update
@@ -926,10 +869,7 @@ struct EvaluationPanel: View {
 
                     policyDetailsList(active.policy, activatedAt: active.activated_at)
 
-                    let previousVersions = policies.filter {
-                        $0.version < active.version && ($0.status == "retired" || $0.status == "approved")
-                    }
-                    if let mostRecentPrev = previousVersions.first {
+                    if let mostRecentPrev = EvaluationInspectorLogic.rollbackTarget(for: active, in: policies) {
                         Button {
                             confirmingRollbackPolicy = mostRecentPrev
                         } label: {
@@ -939,7 +879,7 @@ struct EvaluationPanel: View {
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
-                        .disabled(model.isRequesting)
+                        .disabled(model.isMutating)
                         .padding(.top, 2)
                     }
                 }
@@ -1007,7 +947,7 @@ struct EvaluationPanel: View {
                                     .tint(.purple)
                                     .controlSize(.small)
                                     .frame(maxWidth: .infinity)
-                                    .disabled(model.isRequesting)
+                                    .disabled(model.isMutating)
 
                                     HStack(spacing: 6) {
                                         Button("Approve") {
@@ -1017,7 +957,7 @@ struct EvaluationPanel: View {
                                         .tint(.orange)
                                         .controlSize(.small)
                                         .frame(maxWidth: .infinity)
-                                        .disabled(model.isRequesting)
+                                        .disabled(model.isMutating)
 
                                         Button("Reject") {
                                             confirmingAction = (action: "reject", policy: p)
@@ -1026,7 +966,7 @@ struct EvaluationPanel: View {
                                         .tint(.red)
                                         .controlSize(.small)
                                         .frame(maxWidth: .infinity)
-                                        .disabled(model.isRequesting)
+                                        .disabled(model.isMutating)
                                     }
                                 }
                                 .padding(.top, 4)
@@ -1038,7 +978,7 @@ struct EvaluationPanel: View {
                                 .tint(.green)
                                 .controlSize(.small)
                                 .frame(maxWidth: .infinity)
-                                .disabled(model.isRequesting)
+                                .disabled(model.isMutating)
                                 .padding(.top, 4)
                             } else if p.status == "retired" {
                                 Button("Reactivate (Rollback)") {
@@ -1047,7 +987,7 @@ struct EvaluationPanel: View {
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
                                 .frame(maxWidth: .infinity)
-                                .disabled(model.isRequesting)
+                                .disabled(model.isMutating)
                                 .padding(.top, 4)
                             }
                         }
@@ -1138,7 +1078,7 @@ struct EvaluationPanel: View {
         }
     }
 
-    private func banner(icon: String, iconColor: Color, text: String) -> some View {
+    private func banner(icon: String, iconColor: Color, text: String, onDismiss: (() -> Void)? = nil) -> some View {
         HStack(alignment: .top, spacing: 7) {
             Image(systemName: icon)
                 .font(AppFont.sans(12))
@@ -1147,6 +1087,18 @@ struct EvaluationPanel: View {
                 .font(AppFont.sans(11.5))
                 .foregroundStyle(Palette.ink)
                 .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
+            if let onDismiss {
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark")
+                        .font(AppFont.sans(9.5, weight: .semibold))
+                        .foregroundStyle(Palette.muted)
+                        .frame(width: 18, height: 18)
+                }
+                .buttonStyle(.plain)
+                .help("Dismiss message")
+                .accessibilityLabel("Dismiss message")
+            }
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1214,6 +1166,6 @@ struct EvaluationPanel: View {
     }
 
     private func elapsed(_ value: UInt64?) -> String {
-        value.map { String(format: "%.2f s", Double($0) / 1000) } ?? "0.00 s"
+        EvaluationInspectorLogic.formatElapsed(value)
     }
 }
