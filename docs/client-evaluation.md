@@ -36,14 +36,19 @@ and session methods retain their behavior.
 ```json
 {"jsonrpc":"2.0","id":1,"method":"_arabica/evaluation/get","params":{"sessionId":"ACP_SESSION_ID"}}
 {"jsonrpc":"2.0","id":2,"method":"_arabica/evaluation/refresh","params":{"sessionId":"ACP_SESSION_ID"}}
+{"jsonrpc":"2.0","id":3,"method":"_arabica/evaluation/score","params":{"sessionId":"ACP_SESSION_ID","runId":"RUN_ID","specification":{"task_id":"task-1","version":1,"criteria":[{"id":"c1","check":{"type":"output_contains","value":"done"},"required":true}]}}}
 ```
 
 `get` reads the worker's nonblocking cache. Worker initialization may replay
 persisted evaluations in the background. `refresh` attempts to enqueue a session
 refresh and immediately returns `refresh_accepted: true` or `false`; acceptance
-means queued, not complete. History loading and latest terminal checkpoint
-selection happen on the evaluation thread, never inside the request handler.
-If the session has no terminal run, there is nothing to evaluate yet.
+means queued, not complete. `score` validates an explicit `AcceptanceSpec` and
+runs the built-in `evidence-checks` scorer against a finished run in that
+session, persisting the versioned result to `evaluation.sqlite3`, queueing a
+background refresh, and returning the updated `EvaluationView` snapshot. History
+loading and latest terminal checkpoint selection happen on the evaluation
+thread, never inside the `get` or `refresh` handler. If the session has no
+terminal run, there is nothing to evaluate yet.
 
 Requests resolve ACP session IDs only against sessions registered to this ACP
 connection. They cannot select arbitrary workspaces, paths, or database files.

@@ -226,6 +226,7 @@ struct EvaluationSnapshot: Decodable, Equatable, Sendable {
 final class EvaluationModel: ObservableObject {
     typealias Request = (String, [String: Any]) async throws -> [String: Any]
     @Published private(set) var supported = false
+    @Published private(set) var supportsScoring = false
     @Published private(set) var sessionID: String?
     @Published private(set) var snapshot: EvaluationSnapshot?
     @Published private(set) var isRequesting = false
@@ -238,14 +239,16 @@ final class EvaluationModel: ObservableObject {
     private var generation = UUID()
     private var request: Request?
 
-    func connect(supported: Bool, request: @escaping Request) {
+    func connect(supported: Bool, supportsScoring: Bool = true, request: @escaping Request) {
         reset()
         self.supported = supported
+        self.supportsScoring = supported && supportsScoring
         self.request = request
     }
     func reset() {
         generation = UUID()
         supported = false
+        supportsScoring = false
         request = nil
         cache = [:]
         select(nil)
@@ -359,7 +362,7 @@ final class EvaluationModel: ObservableObject {
         criteria: [RunScoreCriterionDraft],
         scorer: String = "evidence-checks"
     ) async -> Bool {
-        guard supported, !isMutating, let session = sessionID, let request else { return false }
+        guard supported, supportsScoring, !isMutating, let session = sessionID, let request else { return false }
         let spec: [String: Any]
         switch EvaluationInspectorLogic.buildAcceptanceSpecPayload(taskId: taskId, criteria: criteria) {
         case .success(let payload):
@@ -680,6 +683,60 @@ enum EvaluationInspectorLogic {
             "criteria": encodedCriteria,
         ])
     }
+
+    static func presetCriteria(
+        for run: EvaluationSnapshot.Run,
+        preset: RunScorePreset
+    ) -> [RunScoreCriterionDraft] {
+        switch preset {
+        case .finalAnswerContains:
+            return [
+                RunScoreCriterionDraft(
+                    criterionId: "output-contains",
+                    kind: .outputContains,
+                    value: "",
+                    required: true
+                )
+            ]
+        case .allObservedTools:
+            let names = Array(Set((run.snapshot.tools ?? []).map(\.name))).sorted()
+            if names.isEmpty {
+                return [
+                    RunScoreCriterionDraft(
+                        criterionId: "tool-1",
+                        kind: .toolSucceeded,
+                        value: "",
+                        required: true
+                    )
+                ]
+            }
+            return names.enumerated().map { idx, name in
+                RunScoreCriterionDraft(
+                    criterionId: "tool-\(idx + 1)-\(name)",
+                    kind: .toolSucceeded,
+                    value: name,
+                    required: true
+                )
+            }
+        case .structuredOutputRegex:
+            return [
+                RunScoreCriterionDraft(
+                    criterionId: "output-regex",
+                    kind: .outputRegex,
+                    value: #"\{[\s\S]*\}"#,
+                    required: true
+                )
+            ]
+        }
+    }
+}
+
+enum RunScorePreset: String, CaseIterable, Identifiable, Equatable {
+    case finalAnswerContains = "Output Marker"
+    case allObservedTools = "All Observed Tools"
+    case structuredOutputRegex = "JSON Regex"
+
+    var id: String { rawValue }
 }
 
 enum RunScoreCheckKind: String, CaseIterable, Identifiable, Equatable {

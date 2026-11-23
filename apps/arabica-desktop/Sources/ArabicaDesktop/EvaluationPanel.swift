@@ -596,7 +596,12 @@ struct EvaluationPanel: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .disabled(model.isMutating)
+            .disabled(model.isMutating || !model.supportsScoring)
+            .help(
+                model.supportsScoring
+                    ? "Evaluate this run with deterministic acceptance checks"
+                    : "Connect an Arabica agent that advertises _arabica/evaluation/score"
+            )
         }
         .padding(.top, 2)
     }
@@ -1410,6 +1415,21 @@ private struct RunScoringSheet: View {
                 Section("Specification") {
                     TextField("Task ID", text: $taskId)
                         .textFieldStyle(.roundedBorder)
+
+                    HStack(spacing: 6) {
+                        Text("Presets")
+                            .font(AppFont.sans(11))
+                            .foregroundStyle(.secondary)
+                        ForEach(RunScorePreset.allCases) { preset in
+                            Button(preset.rawValue) {
+                                criteria = EvaluationInspectorLogic.presetCriteria(for: run, preset: preset)
+                                validationMessage = nil
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                        Spacer()
+                    }
                 }
 
                 Section {

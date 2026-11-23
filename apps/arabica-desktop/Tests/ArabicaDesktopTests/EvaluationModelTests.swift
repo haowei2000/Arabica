@@ -531,6 +531,46 @@ final class EvaluationModelTests: XCTestCase {
         XCTAssertEqual(capturedParams?["runId"] as? String, "run-12345678")
         XCTAssertEqual(capturedParams?["scorer"] as? String, "evidence-checks")
         XCTAssertEqual(model.message, "Scored run run-1234 with 2 criteria.")
+
+        let capWithScore: [String: Any] = [
+            "_meta": [
+                "arabica.evaluation": [
+                    "schemaVersion": 1,
+                    "get": "_arabica/evaluation/get",
+                    "refresh": "_arabica/evaluation/refresh",
+                    "score": "_arabica/evaluation/score",
+                ]
+            ]
+        ]
+        XCTAssertTrue(EvaluationCapability.supportsScoring(by: capWithScore))
+        XCTAssertFalse(EvaluationCapability.supportsScoring(by: [:]))
+
+        let unsupportedModel = EvaluationModel()
+        unsupportedModel.connect(supported: true, supportsScoring: false) { _, _ in
+            XCTFail("score should not be sent when scoring capability is absent")
+            return [:]
+        }
+        unsupportedModel.select("session")
+        let blocked = await unsupportedModel.scoreRun(runId: "r1", taskId: "t1", criteria: validCriteria)
+        XCTAssertFalse(blocked)
+
+        let runWithTools = EvaluationSnapshot.Run(
+            snapshot: .init(
+                run_id: "r-tools", session_id: "session", workspace_id: "workspace",
+                terminal_status: "completed",
+                timing: .init(model_call_ms_total: 100, model_calls: 1, usage_reported_calls: 1),
+                tools: [
+                    .init(call_id: "1", name: "shell", is_error: false, runner_outcome: "succeeded"),
+                    .init(call_id: "2", name: "write_file", is_error: false, runner_outcome: "succeeded"),
+                    .init(call_id: "3", name: "shell", is_error: false, runner_outcome: "succeeded"),
+                ],
+                policy_fingerprints: nil
+            ),
+            acceptance: nil
+        )
+        let toolPresets = EvaluationInspectorLogic.presetCriteria(for: runWithTools, preset: .allObservedTools)
+        XCTAssertEqual(toolPresets.map(\.value), ["shell", "write_file"])
+        XCTAssertTrue(toolPresets.allSatisfy { $0.kind == .toolSucceeded })
     }
 }
 

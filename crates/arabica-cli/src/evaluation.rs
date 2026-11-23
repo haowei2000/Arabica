@@ -821,3 +821,103 @@ pub(crate) fn view(
         policies,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arabica_adapters::{NewSession, SqliteSessionStore};
+    use arabica_protocol::{
+        CommandId, Event, EventEnvelope, EventId, PROTOCOL_VERSION, RunId, SessionId, WorkspaceId,
+    };
+    use arabica_runtime::{AcceptanceCheck, AcceptanceCriterion, AcceptanceSpec};
+    use arabica_session::EventVisibility;
+
+    #[test]
+    fn score_session_run_persists_acceptance_for_terminal_run() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = WorkspaceId::new("ws-score");
+        let session = SessionId::new("sess-score");
+        let run_id = RunId::new("run-score-1");
+        let store = SqliteSessionStore::create(
+            dir.path(),
+            NewSession {
+                workspace_id: &workspace,
+                session_id: &session,
+                cwd: Path::new("/workspace"),
+                profile: None,
+                instructions_sha256: None,
+            },
+        )
+        .expect("create session store");
+
+        let events = vec![
+            EventEnvelope {
+                protocol_version: PROTOCOL_VERSION.to_owned(),
+                event_id: EventId::new("evt-1"),
+                command_id: CommandId::new("cmd-1"),
+                workspace_id: workspace.clone(),
+                session_id: session.clone(),
+                run_id: Some(run_id.clone()),
+                sequence: 1,
+                occurred_at_ms: 1_000,
+                event: Event::RunStarted,
+            },
+            EventEnvelope {
+                protocol_version: PROTOCOL_VERSION.to_owned(),
+                event_id: EventId::new("evt-2"),
+                command_id: CommandId::new("cmd-1"),
+                workspace_id: workspace.clone(),
+                session_id: session.clone(),
+                run_id: Some(run_id.clone()),
+                sequence: 2,
+                occurred_at_ms: 1_500,
+                event: Event::RunCompleted {
+                    output: Some("all checks done".into()),
+                },
+            },
+        ];
+        for event in &events {
+            store
+                .append(event, EventVisibility::Client)
+                .expect("append event");
+        }
+
+        let spec = AcceptanceSpec {
+            task_id: "verify-done".into(),
+            version: 1,
+            criteria: vec![
+                AcceptanceCriterion::new(
+                    "contains-done",
+                    AcceptanceCheck::OutputContains {
+                        value: "done".into(),
+                    },
+                )
+                .required(),
+            ],
+        };
+
+        let scored = score_session_run(
+            dir.path(),
+            &workspace,
+            &session,
+            &run_id.0,
+            &spec,
+            "evidence-checks",
+        )
+        .expect("score run");
+
+        let acceptance = scored.acceptance.expect("acceptance persisted");
+        assert_eq!(acceptance.verified_success, Some(true));
+        assert_eq!(acceptance.results.len(), 1);
+        assert_eq!(acceptance.results[0].criterion_id, "contains-done");
+
+        let db =
+            arabica_adapters::SqliteEvaluationStore::open(&dir.path().join("evaluation.sqlite3"))
+                .expect("open eval db");
+        let reloaded = db
+            .latest_acceptance(&scored.snapshot)
+            .expect("read acceptance")
+            .expect("acceptance row exists");
+        assert_eq!(reloaded.verified_success, Some(true));
+    }
+}

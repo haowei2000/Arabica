@@ -593,7 +593,10 @@ final class DesktopModel: ObservableObject {
             let capabilities = initialized["agentCapabilities"] as? [String: Any]
             let promptCapabilities = capabilities?["promptCapabilities"] as? [String: Any]
             supportsImageInput = promptCapabilities?["image"] as? Bool ?? false
-            evaluation.connect(supported: EvaluationCapability.supported(by: initialized)) {
+            evaluation.connect(
+                supported: EvaluationCapability.supported(by: initialized),
+                supportsScoring: EvaluationCapability.supportsScoring(by: initialized)
+            ) {
                 [weak self] method, params in
                 guard let self else { throw ACPError.disconnected }
                 return try await self.client.request(method, params: params, timeoutSeconds: 10)
