@@ -69,16 +69,16 @@ struct ArabicaDesktopApp: App {
                     sidebarVisible?.toggle()
                 }
                 .keyboardShortcut("s", modifiers: [.command, .option])
-                .disabled(sidebarVisible == nil)
+                .disabled(sidebarVisible == nil || model?.projectGroups.isEmpty != false)
                 // Registered here rather than on the toolbar menu item, whose
                 // shortcut only fires while that menu is open.
                 Toggle("Show Blend Inspector", isOn: $showEvaluation)
                     .keyboardShortcut("i", modifiers: [.command, .option])
             }
             CommandGroup(after: .textEditing) {
-                Button("Search Conversations") { searchConversations?() }
+                Button("Filter Conversations") { searchConversations?() }
                     .keyboardShortcut("f", modifiers: [.command, .shift])
-                    .disabled(searchConversations == nil)
+                    .disabled(searchConversations == nil || model?.projectGroups.isEmpty != false)
             }
             CommandMenu("Workspace") {
                 Button("Open Workspace…") { model?.chooseWorkspace() }
@@ -168,7 +168,7 @@ struct DesktopView: View {
     var body: some View {
         GeometryReader { geometry in
             HStack(spacing: 0) {
-                if sidebarVisible && SidebarLayout.canShowSidebar(availableWidth: geometry.size.width) {
+                if sidebarVisible && !model.projectGroups.isEmpty && SidebarLayout.canShowSidebar(availableWidth: geometry.size.width) {
                     ProjectsSidebarView(model: model, state: sidebarState)
                         .frame(
                             width: SidebarLayout.resolvedWidth(
@@ -200,17 +200,18 @@ struct DesktopView: View {
                 } label: {
                     Label("Toggle Sidebar", systemImage: "sidebar.left")
                 }
-                .disabled(!SidebarLayout.canShowSidebar(availableWidth: windowWidth))
+                .disabled(model.projectGroups.isEmpty || !SidebarLayout.canShowSidebar(availableWidth: windowWidth))
                 .help(
                     SidebarLayout.canShowSidebar(availableWidth: windowWidth)
                         ? "Toggle Sidebar (Cmd+Opt+S)" : "Widen the window to show the sidebar")
 
                 Button(action: presentConversationSearch) {
-                    Label("Search Conversations", systemImage: "magnifyingglass")
+                    Label("Filter Conversations", systemImage: "magnifyingglass")
                 }
                 .tint(sidebarState.hasSearchQuery ? .accentColor : nil)
                 .accessibilityValue(sidebarState.hasSearchQuery ? "Filtering: \(sidebarState.searchText)" : "No filter")
-                .help("Search Conversations (Cmd+Shift+F)")
+                .disabled(model.projectGroups.isEmpty)
+                .help("Filter Conversations (Cmd+Shift+F)")
                 .popover(isPresented: $sidebarState.isSearchPresented, arrowEdge: .bottom) {
                     conversationSearch
                 }
@@ -272,11 +273,15 @@ struct DesktopView: View {
                         .accessibilityLabel("Error")
                     // Orange text fails contrast on light canvases; the icon
                     // carries the severity color instead.
-                    Text(error)
-                        .font(AppFont.sans(12))
-                        .foregroundStyle(Palette.ink)
-                        .lineLimit(2)
-                        .textSelection(.enabled)
+                    ScrollView {
+                        Text(error)
+                            .font(AppFont.sans(13))
+                            .foregroundStyle(Palette.ink)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxHeight: 88)
+                    .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 8)
                     if !model.isConnected, let workspace = model.workspace {
                         Button("Reconnect") {
@@ -299,7 +304,8 @@ struct DesktopView: View {
                     } label: {
                         Label("Dismiss Error", systemImage: "xmark")
                             .labelStyle(.iconOnly)
-                            .frame(width: 24, height: 24)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .help("Dismiss error")
@@ -322,7 +328,7 @@ struct DesktopView: View {
 
     private var conversationSearch: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Search Conversations")
+            Text("Filter Conversations")
                 .font(.headline)
             ToolbarConversationSearchField(
                 text: $sidebarState.searchText,
@@ -490,23 +496,10 @@ struct DesktopView: View {
         } description: {
             Text(
                 model.workspace == nil
-                    ? "Select a workspace folder to start working with Arabica."
+                    ? "Choose a project folder below. You can draft a message before opening it."
                     : "Ask a question, generate code, inspect files, or run tests."
             )
             .font(.subheadline)
-        } actions: {
-            Button(model.workspace == nil ? "Open Workspace" : (model.isConnected ? "New Conversation" : "Reconnect")) {
-                if let workspace = model.workspace, !model.isConnected {
-                    Task { await model.openWorkspace(workspace) }
-                } else if model.workspace == nil {
-                    model.chooseWorkspace()
-                } else {
-                    Task { await model.newSession() }
-                }
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.regular)
-            .disabled(model.isConnecting || model.isCreatingSession)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(.horizontal, 28)
@@ -580,6 +573,7 @@ private final class ConversationScrollTrackingView: NSView {
 private struct ConversationFeedView: View {
     @ObservedObject var model: DesktopModel
     @State private var followsLatest = true
+    @State private var messageQuery = ""
     private let endID = "conversation-end"
 
     var body: some View {
@@ -597,11 +591,14 @@ private struct ConversationFeedView: View {
                         .padding(.bottom, 16)
                     }
                     LazyVStack(alignment: .leading, spacing: 16) {
-                        let feed = model.items.groupedForFeed
+                        let feed = model.items.feed(matching: messageQuery)
+                        if feed.isEmpty && !messageQuery.isEmpty && !model.isLoadingSession {
+                            ContentUnavailableView.search(text: messageQuery)
+                        }
                         ForEach(feed) { group in
                             // Only the newest group can still be streaming.
                             ChatGroupRow(
-                                group: group, isRunning: model.isRunning && group.id == feed.last?.id,
+                                group: group, isRunning: messageQuery.isEmpty && model.isRunning && group.id == feed.last?.id,
                                 onEdit: model.editAsNewMessage
                             )
                             .id(group.id)
@@ -626,8 +623,9 @@ private struct ConversationFeedView: View {
                 .padding(.horizontal, 24)
                 .padding(.vertical, 20)
             }
+            .searchable(text: $messageQuery, placement: .toolbar, prompt: "Filter messages")
             .overlay(alignment: .bottomTrailing) {
-                if !followsLatest {
+                if !followsLatest && messageQuery.isEmpty {
                     Button {
                         followsLatest = true
                         proxy.scrollTo(endID, anchor: .bottom)
@@ -641,17 +639,15 @@ private struct ConversationFeedView: View {
             }
             .onAppear { proxy.scrollTo(endID, anchor: .bottom) }
             .onChange(of: model.selectedSessionID) { _, _ in
+                messageQuery = ""
                 followsLatest = true
                 proxy.scrollTo(endID, anchor: .bottom)
             }
-            .onChange(of: model.items.count) { _, _ in
-                if followsLatest { proxy.scrollTo(endID, anchor: .bottom) }
+            .onChange(of: messageQuery) { _, query in
+                if query.isEmpty { proxy.scrollTo(endID, anchor: .bottom) }
             }
-            .onChange(of: model.items.last?.text.count) { _, _ in
-                if followsLatest { proxy.scrollTo(endID, anchor: .bottom) }
-            }
-            .onChange(of: model.items.last?.detail?.count) { _, _ in
-                if followsLatest { proxy.scrollTo(endID, anchor: .bottom) }
+            .onChange(of: [model.items.count, model.items.last?.text.count, model.items.last?.detail?.count]) { _, _ in
+                if followsLatest && messageQuery.isEmpty { proxy.scrollTo(endID, anchor: .bottom) }
             }
         }
     }
@@ -742,13 +738,7 @@ private struct ProjectsSidebarView: View {
             if state.showsArchived { archiveHeading }
             if state.hasSearchQuery { activeFilter }
 
-            if model.projectGroups.isEmpty {
-                ContentUnavailableView {
-                    Label("No Workspaces", systemImage: "folder")
-                } description: {
-                    Text("Open a workspace from the toolbar to begin.")
-                }
-            } else if filteredProjects.isEmpty {
+            if filteredProjects.isEmpty {
                 if state.hasSearchQuery {
                     ContentUnavailableView.search(text: state.searchText)
                 } else {
@@ -948,6 +938,12 @@ enum ChatFeedItem: Identifiable {
 }
 
 extension Array where Element == ChatItem {
+    func feed(matching query: String) -> [ChatFeedItem] {
+        guard !query.isEmpty else { return groupedForFeed }
+        return filter { ($0.kind == .assistant || $0.kind == .user) && $0.text.localizedStandardContains(query) }
+            .groupedForFeed
+    }
+
     var groupedForFeed: [ChatFeedItem] {
         var feed: [ChatFeedItem] = []
         var currentTools: [ChatItem] = []
@@ -1015,7 +1011,7 @@ private struct MessageCopyButton: View {
             }
         } label: {
             Label(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc")
-                .font(AppFont.sans(10.5))
+                .font(AppFont.sans(11))
                 .foregroundStyle(Palette.muted)
                 .padding(.horizontal, 6)
                 .frame(height: 20)
@@ -1051,7 +1047,7 @@ private struct UserMessageView: View {
                 onEdit(item.text)
             } label: {
                 Label("Edit", systemImage: "pencil")
-                    .font(AppFont.sans(10.5))
+                    .font(AppFont.sans(11))
                     .foregroundStyle(Palette.muted)
                     .padding(.horizontal, 6)
                     .frame(height: 20)
@@ -1407,7 +1403,7 @@ private struct ToolGroupCardView: View {
                                 .foregroundStyle(Color.green.opacity(0.85))
                             if tools.count > 1 {
                                 Text("\(tools.count)")
-                                    .font(AppFont.event(10))
+                                    .font(AppFont.event(11))
                                     .foregroundStyle(Palette.muted)
                             }
                         }
@@ -1472,7 +1468,7 @@ private struct ToolItemDetailView: View {
 
                     if let path = item.path, !path.isEmpty {
                         Text(URL(fileURLWithPath: path).lastPathComponent)
-                            .font(AppFont.code(10))
+                            .font(AppFont.code(11))
                             .foregroundStyle(Palette.muted)
                             .padding(.horizontal, 5)
                             .padding(.vertical, 2)
@@ -1507,9 +1503,9 @@ private struct ToolItemDetailView: View {
                     HStack {
                         if let path = item.path, !path.isEmpty {
                             Text(path)
-                                .font(AppFont.code(10))
+                                .font(AppFont.code(11))
                                 .foregroundStyle(Palette.muted)
-                                .lineLimit(1)
+                                .textSelection(.enabled)
                         }
                         Spacer()
                         Button {
@@ -1525,7 +1521,7 @@ private struct ToolItemDetailView: View {
                                 Image(systemName: copied ? "checkmark" : "doc.on.doc")
                                     .font(AppFont.sans(9))
                                 Text(copied ? "Copied" : "Copy")
-                                    .font(AppFont.sans(10))
+                                    .font(AppFont.sans(11))
                             }
                             .foregroundStyle(copied ? Color.green : Palette.muted)
                             .padding(.horizontal, 6)

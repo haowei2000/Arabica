@@ -22,14 +22,14 @@ struct ComposerView: View {
                                     Image(systemName: "paperclip")
                                         .font(AppFont.sans(10))
                                     Text(file.lastPathComponent)
-                                        .font(AppFont.code(11))
+                                        .font(AppFont.code(12))
                                         .lineLimit(1)
                                     Button {
                                         model.attachedFiles.removeAll { $0 == file }
                                     } label: {
                                         Image(systemName: "xmark")
                                             .font(AppFont.sans(9, weight: .bold))
-                                            .frame(width: 18, height: 18)
+                                            .frame(width: 44, height: 44)
                                             .contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)
@@ -49,7 +49,7 @@ struct ComposerView: View {
 
                 // Input text field
                 TextField(
-                    model.selectedSessionID == nil ? "Draft a message, then create a conversation…" : "Send a message…",
+                    model.selectedSessionID == nil ? "Draft a message…" : "Send a message…",
                     text: $model.draft, axis: .vertical
                 )
                 .textFieldStyle(.plain)
@@ -73,7 +73,8 @@ struct ComposerView: View {
                         Image(systemName: "paperclip")
                             .font(AppFont.sans(13))
                             .foregroundStyle(Palette.muted)
-                            .frame(width: 26, height: 26)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .help("Attach files")
@@ -93,13 +94,16 @@ struct ComposerView: View {
                             Image(systemName: "slash.circle")
                                 .font(AppFont.sans(13))
                                 .foregroundStyle(Palette.muted)
-                                .frame(width: 26, height: 26)
+                                .frame(width: 44, height: 44)
                         }
                         .menuStyle(.borderlessButton)
                         .help("Slash commands")
                     }
 
-                    policyControl
+                    if model.isSessionReady {
+                        let selection = ComposerPolicySelection(options: model.composerConfigurationOptions)
+                        if selection.hasOptions || !model.availableSessionModes.isEmpty { policyControl(selection) }
+                    }
 
                     Spacer(minLength: 4)
 
@@ -112,6 +116,8 @@ struct ComposerView: View {
                                 .padding(.horizontal, 10)
                                 .frame(height: 28)
                                 .background(Color.red.opacity(model.isStopping ? 0.5 : 0.85), in: Capsule())
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .disabled(model.isStopping)
@@ -136,6 +142,8 @@ struct ComposerView: View {
                             .padding(.horizontal, 10)
                             .frame(height: 28)
                             .background(isEnabled ? Palette.ink : Palette.card, in: Capsule())
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .fixedSize()
@@ -183,7 +191,7 @@ struct ComposerView: View {
                     .buttonStyle(.link)
             }
             .composerStatusStyle()
-        } else if phase != .ready, phase != .empty {
+        } else if phase != .ready, phase != .empty, phase != .chooseWorkspace {
             HStack(spacing: 6) {
                 Image(systemName: phase.symbol)
                 VStack(alignment: .leading, spacing: 2) {
@@ -206,13 +214,8 @@ struct ComposerView: View {
         }
     }
 
-    private var policySelection: ComposerPolicySelection {
-        ComposerPolicySelection(options: model.composerConfigurationOptions)
-    }
-
-    private var policyControl: some View {
+    private func policyControl(_ selection: ComposerPolicySelection) -> some View {
         let contextID = model.selectedSessionID
-        let selection = policySelection
         let feedback = model.composerConfigurationFeedback
         let failureDetail = feedback.flatMap { $0.kind == .failed ? $0.detail : nil }
         let modes = model.availableSessionModes.compactMap { raw -> ComposerPolicyMenuMode? in
@@ -315,7 +318,7 @@ struct ComposerView: View {
 
 private extension View {
     func composerStatusStyle() -> some View {
-        font(AppFont.sans(11))
+        font(AppFont.sans(12))
             .foregroundStyle(Palette.muted)
             .padding(.horizontal, 6)
             .padding(.top, 6)
