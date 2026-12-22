@@ -380,46 +380,26 @@ fn wrap_line_for_display(
 fn wrapped_rows(
     transcript: &Transcript,
     width: usize,
+    lines: std::ops::Range<usize>,
 ) -> impl DoubleEndedIterator<Item = DisplayRow> + '_ {
-    transcript
-        .blocks
-        .iter()
-        .enumerate()
-        .flat_map(move |(block_index, &(start, end))| {
-            (start..end).flat_map(move |source_line| {
-                wrap_line_for_display(
-                    &transcript.lines[source_line],
-                    width,
-                    block_index,
-                    source_line,
-                )
-            })
+    let blocks = &transcript.blocks;
+    let first = blocks.partition_point(|&(_, end)| end <= lines.start);
+    let last = blocks.partition_point(|&(start, _)| start < lines.end);
+    (first..last).flat_map(move |block_index| {
+        let (start, end) = blocks[block_index];
+        (start.max(lines.start)..end.min(lines.end)).flat_map(move |source_line| {
+            wrap_line_for_display(
+                &transcript.lines[source_line],
+                width,
+                block_index,
+                source_line,
+            )
         })
+    })
 }
 
 fn display_rows(transcript: &Transcript, width: usize) -> Vec<DisplayRow> {
-    wrapped_rows(transcript, width).collect()
-}
-
-/// Splits `text` into styled spans following the source line's span
-/// layout: styles are copied from the original spans proportionally by
-/// walking both texts in step. Used by search-hit rendering, which
-/// rebuilds a row with highlight segments.
-fn push_plain_spans(spans: &mut Vec<Span>, text: &str, source: &Line) {
-    let mut styles = source
-        .spans
-        .iter()
-        .flat_map(|span| span.content.chars().map(|_| span.style));
-    let mut style = Style::default();
-    for ch in text.chars() {
-        style = styles.next().unwrap_or(style);
-        match spans.last_mut() {
-            Some(last) if last.style == style => {
-                last.content.to_mut().push(ch);
-            }
-            _ => spans.push(Span::styled(ch.to_string(), style)),
-        }
-    }
+    wrapped_rows(transcript, width, 0..transcript.lines.len()).collect()
 }
 
 /// Replaces a one-row block's line in place (the running ⏺ line flipping
@@ -579,7 +559,6 @@ fn scroll_by(app: &mut App, transcript: &Transcript, visible_rows: usize, delta:
     if app.scroll_pinned {
         app.new_output_baseline = None;
     }
-    app.release_search_anchor();
 }
 
 fn print_block(transcript: &mut Transcript, text: &str, style: Style) {
@@ -898,9 +877,6 @@ struct Search {
     query: String,
     /// Index into the flattened match list the view is anchored to.
     current: usize,
-    /// While set, the view stays locked to `current`'s match; scrolling or
-    /// typing releases the lock (F3/Shift+F3 re-engages it).
-    pinned: bool,
 }
 
 /// Source line and byte offset of a search match.
@@ -941,40 +917,55 @@ fn line_matches(text: &str, lower_query: &str) -> Vec<(usize, usize)> {
 }
 
 /// All hits of `query` across the transcript, in order.
-fn search_hits(transcript: &Transcript, query: &str) -> Vec<SearchHit> {
-    let mut hits = Vec::new();
-    let query = query.to_lowercase();
-    for (line_index, line) in transcript.lines.iter().enumerate() {
-        for (start, _) in line_matches(&plain_text(line), &query) {
-            hits.push(SearchHit {
-                line: line_index,
-                start_byte: start,
-            });
-        }
-    }
-    hits
+fn search_hits<'a>(
+    transcript: &'a Transcript,
+    query: &'a str,
+) -> impl Iterator<Item = SearchHit> + 'a {
+    transcript
+        .lines
+        .iter()
+        .enumerate()
+        .flat_map(move |(line, text)| {
+            line_matches(&plain_text(text), query)
+                .into_iter()
+                .map(move |(start_byte, _)| SearchHit { line, start_byte })
+        })
 }
 
-fn display_hit_ranges(
-    transcript: &Transcript,
-    row: &DisplayRow,
-    query: &str,
-) -> Vec<(usize, usize)> {
-    let source = &transcript.lines[row.source_line];
-    let row_end = row.end_byte();
-    line_matches(&plain_text(source), &query.to_lowercase())
-        .into_iter()
-        .filter_map(|(start, end)| {
-            let visible_start = start.max(row.byte_offset);
-            let visible_end = end.min(row_end);
-            (visible_start < visible_end).then(|| {
-                (
-                    visible_start - row.byte_offset,
-                    visible_end - row.byte_offset,
-                )
-            })
-        })
-        .collect()
+/// Match against source text so a hit may cross both span and row boundaries.
+fn highlight_matches(row: &mut DisplayRow, source: &Line, query: &str) {
+    let matches = line_matches(&plain_text(source), query);
+    let mut offset = row.byte_offset;
+    let mut hits = &matches[matches.partition_point(|&(_, end)| end <= offset)..];
+    if hits
+        .first()
+        .is_none_or(|&(start, _)| start >= row.end_byte())
+    {
+        return;
+    }
+    let mut spans: Vec<Span> = Vec::new();
+    for span in &row.line.spans {
+        for ch in span.content.chars() {
+            let mut style = span.style;
+            if let Some(&(start, end)) = hits.first() {
+                if offset >= start {
+                    style = style
+                        .add_modifier(Modifier::BOLD)
+                        .fg(Color::Black)
+                        .bg(Color::Yellow);
+                }
+                if offset + ch.len_utf8() >= end {
+                    hits = &hits[1..];
+                }
+            }
+            match spans.last_mut() {
+                Some(last) if last.style == style => last.content.to_mut().push(ch),
+                _ => spans.push(Span::styled(ch.to_string(), style)),
+            }
+            offset += ch.len_utf8();
+        }
+    }
+    row.line.spans = spans;
 }
 
 const COMMANDS: &[&str] = &[
@@ -1233,48 +1224,38 @@ impl Default for App {
 impl App {
     /// Starts (or restarts) a search with `query`, anchored at the first
     /// match.
-    fn start_search(&mut self, transcript: &Transcript, query: String) -> usize {
+    fn start_search(&mut self, transcript: &Transcript, query: &str) -> usize {
         if query.is_empty() {
             self.search = None;
             return 0;
         }
-        let hits = search_hits(transcript, &query);
-        self.search = Some(Search {
-            query,
-            current: 0,
-            pinned: true,
-        });
+        let query = query.to_lowercase();
+        let mut hits = search_hits(transcript, &query);
+        let first = hits.next();
+        let count = usize::from(first.is_some()) + hits.count();
+        self.search = Some(Search { query, current: 0 });
         if self.scroll_pinned {
             self.new_output_baseline = Some(transcript.blocks.len());
         }
-        if let Some(hit) = hits.first() {
-            self.jump_search_to_visible(transcript, hit);
+        if let Some(hit) = first {
+            self.jump_search_to_visible(transcript, &hit);
         }
-        hits.len()
+        count
     }
 
-    /// Moves to the next (down=false→previous) match.
+    /// Cycle through matches in either direction.
     fn step_search(&mut self, transcript: &Transcript, forward: bool) {
         let Some(search) = self.search.as_mut() else {
             return;
         };
-        let hits = search_hits(transcript, &search.query);
+        let hits: Vec<_> = search_hits(transcript, &search.query).collect();
         if hits.is_empty() {
             return;
         }
         let delta = if forward { 1 } else { hits.len() - 1 };
         search.current = (search.current + delta) % hits.len();
-        search.pinned = true;
         let hit = &hits[search.current];
         self.jump_search_to_visible(transcript, hit);
-    }
-
-    /// Drops the search's hold on the scroll position without forgetting
-    /// the query, so F3/Shift+F3 can re-anchor to another match later.
-    fn release_search_anchor(&mut self) {
-        if let Some(search) = self.search.as_mut() {
-            search.pinned = false;
-        }
     }
 
     /// Pins the scroll so the current match's row is on screen.
@@ -1282,7 +1263,7 @@ impl App {
         let width = LAST_WIDTH.load(std::sync::atomic::Ordering::Relaxed).max(1);
         // Keep one row of context without collecting the entire reflowed history.
         let mut previous = None;
-        for (index, row) in wrapped_rows(transcript, width).enumerate() {
+        for (index, row) in wrapped_rows(transcript, width, 0..hit.line + 1).enumerate() {
             if row.source_line == hit.line && hit.start_byte < row.end_byte() {
                 self.set_scroll_anchor(previous.as_ref().or(Some(&row)), index.saturating_sub(1));
                 self.scroll_pinned = false;
@@ -1730,7 +1711,7 @@ fn command(
     }
     match text {
         _ if is_find_command(text) => {
-            let query = text.trim_start_matches("/find").trim().to_owned();
+            let query = text.trim_start_matches("/find").trim();
             if query.is_empty() {
                 print_dim(
                     transcript,
@@ -2472,7 +2453,7 @@ mod tests {
         let mut transcript = Transcript::default();
         transcript.push_block(vec![Line::raw("alpha bravo")]);
         transcript.push_block(vec![Line::raw("bravo alpha"), Line::raw("none here")]);
-        let hits = search_hits(&transcript, "ALPHA");
+        let hits: Vec<_> = search_hits(&transcript, "alpha").collect();
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].line, 0);
         assert_eq!(hits[1].line, 1);
@@ -2766,7 +2747,6 @@ mod tests {
             search: Some(Search {
                 query: "match".to_owned(),
                 current: 0,
-                pinned: false,
             }),
             ..Default::default()
         };
@@ -2809,7 +2789,6 @@ mod tests {
             search: Some(Search {
                 query: "match".to_owned(),
                 current: 0,
-                pinned: false,
             }),
             highlighted: Some(2),
             ..Default::default()
@@ -2993,20 +2972,25 @@ mod tests {
             cursor: 5,
             ..Default::default()
         };
-        for (width, height) in [(1, 1), (8, 2), (12, 4), (80, 24)] {
-            app.scroll_pinned = true;
+        for (width, height) in [(1, 1), (8, 2), (12, 4), (20, 12), (80, 24)] {
             let backend = ratatui::backend::TestBackend::new(width, height);
             let mut terminal = Terminal::new(backend).unwrap();
-            terminal
-                .draw(|frame| render_fullscreen(frame, &app, &transcript))
-                .unwrap();
-            let pinned = terminal.backend().buffer().clone();
-            app.scroll_pinned = false;
-            app.scroll_offset_rows = usize::MAX;
-            terminal
-                .draw(|frame| render_fullscreen(frame, &app, &transcript))
-                .unwrap();
-            assert_eq!(terminal.backend().buffer(), &pinned);
+            let rows = display_rows(&transcript, width as usize);
+            for top in [0, rows.len() / 2, rows.len() - 1, usize::MAX] {
+                app.scroll_pinned = top == usize::MAX;
+                app.set_scroll_anchor(rows.get(top), top);
+                terminal
+                    .draw(|frame| render_fullscreen(frame, &app, &transcript))
+                    .unwrap();
+                let actual = terminal.backend().buffer().clone();
+                // With no anchor the renderer uses the full transcript and absolute offset.
+                app.scroll_pinned = false;
+                app.scroll_anchor = None;
+                terminal
+                    .draw(|frame| render_fullscreen(frame, &app, &transcript))
+                    .unwrap();
+                assert_eq!(terminal.backend().buffer(), &actual);
+            }
         }
     }
 
@@ -3054,17 +3038,22 @@ mod tests {
     #[test]
     fn search_highlight_continues_across_reflowed_rows() {
         let mut transcript = Transcript::default();
-        transcript.push_block(vec![Line::raw("abcdefgh")]);
-        let rows = display_rows(&transcript, 5);
-        assert!(display_hit_ranges(&transcript, &rows[1], "abc").is_empty());
-        assert_eq!(
-            display_hit_ranges(&transcript, &rows[0], "def"),
-            vec![(3, 5)]
-        );
-        assert_eq!(
-            display_hit_ranges(&transcript, &rows[1], "def"),
-            vec![(0, 1)]
-        );
+        let source = Line::from(vec![Span::raw("abcd"), Span::styled("éfgh", theme::user())]);
+        transcript.push_block(vec![source.clone()]);
+        let mut rows = display_rows(&transcript, 5);
+        highlight_matches(&mut rows[1], &source, "abc");
+        assert_eq!(rows[1].line.spans[0].style, theme::user());
+        for row in &mut rows {
+            highlight_matches(row, &source, "déf");
+        }
+        let spans = &rows[0].line.spans;
+        assert_eq!(spans[0].content, "abc");
+        assert_eq!(spans[1].content, "dé");
+        assert_eq!(spans[1].style.bg, Some(Color::Yellow));
+        let spans = &rows[1].line.spans;
+        assert_eq!(spans[0].content, "f");
+        assert_eq!(spans[0].style.bg, Some(Color::Yellow));
+        assert_eq!(spans[1].style, theme::user());
     }
 
     #[test]
@@ -3164,7 +3153,7 @@ mod tests {
         transcript.push_block(vec![Line::raw("needle beta")]);
         let mut app = App::default();
         let rows = display_rows(&transcript, 80);
-        assert_eq!(app.start_search(&transcript, "needle".to_owned()), 2);
+        assert_eq!(app.start_search(&transcript, "NEEDLE"), 2);
         // First hit is "needle alpha" (line 100); anchored one row above.
         assert_eq!(app.scroll_offset_rows, 99);
 
@@ -3176,19 +3165,19 @@ mod tests {
         // n steps to "needle beta" (line 102) and re-anchors there.
         app.step_search(&transcript, true);
         assert_eq!(app.scroll_offset_rows, 101);
-        assert!(app.search.as_ref().is_some_and(|search| search.pinned));
+        assert!(app.scroll_anchor.is_some());
 
         // Wheel scroll releases the anchor; the view moves with the wheel
         // (the anchor was clamped to the last screenful at 103-10=93).
         scroll_by(&mut app, &transcript, 10, -3);
-        assert!(app.search.as_ref().is_some_and(|search| !search.pinned));
+        assert_eq!(app.scroll_anchor.unwrap().source_line, 90);
         assert_eq!(first_visible_row(&app, &rows, 10), 90);
 
         // n re-engages the anchor, wrapping from the last hit back to the
         // first ("needle alpha", anchored one row above it).
         app.step_search(&transcript, true);
         assert_eq!(app.scroll_offset_rows, 99);
-        assert!(app.search.as_ref().is_some_and(|search| search.pinned));
+        assert!(app.scroll_anchor.is_some());
     }
 
     #[test]

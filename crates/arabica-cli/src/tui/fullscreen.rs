@@ -189,54 +189,46 @@ pub(super) fn render_fullscreen(frame: &mut Frame, app: &App, transcript: &Trans
 
 fn render_history(frame: &mut Frame, app: &App, transcript: &Transcript, pane: Rect) -> usize {
     let visible_rows = pane.height as usize;
-    let rows = wrapped_rows(transcript, pane.width as usize);
+    let width = pane.width as usize;
+    let all = 0..transcript.lines.len();
+    // Two panes cover bottom clamping and the streaming tail's offset budget.
+    let context = 2 * visible_rows;
     let rows: Vec<_> = if app.scroll_pinned {
-        // The tail only uses the offset up to one pane above the visible rows.
-        let mut tail: Vec<_> = rows.rev().take(2 * visible_rows).collect();
+        let mut tail: Vec<_> = wrapped_rows(transcript, width, all)
+            .rev()
+            .take(context)
+            .collect();
         tail.reverse();
         tail
+    } else if let Some(anchor) = app.scroll_anchor
+        // A completed tool can replace its running summary with shorter text.
+        && (anchor.byte_offset == 0 || anchor.byte_offset < plain_text(&transcript.lines[anchor.source_line]).len())
+    {
+        // Each source line fills at least one display row, even after a resize.
+        let line = anchor.source_line;
+        wrapped_rows(
+            transcript,
+            width,
+            line.saturating_sub(context)..line + visible_rows,
+        )
+        .collect()
     } else {
-        rows.collect()
+        display_rows(transcript, width)
     };
     let offset = first_visible_row(app, &rows, visible_rows);
     let lines: Vec<Line> = rows
         .into_iter()
         .skip(offset)
         .take(visible_rows)
-        .map(|display_row| {
-            let highlighted = app.highlighted == Some(display_row.block_index);
-            let hit_ranges = app
-                .search
-                .as_ref()
-                .map(|search| display_hit_ranges(transcript, &display_row, &search.query))
-                .unwrap_or_default();
-            let mut row = display_row.line;
-            if !hit_ranges.is_empty() {
-                // Rebuild spans, splitting any span text at match boundaries
-                // so the hit substring gets the highlight style.
-                let plain: String = row.spans.iter().map(|span| span.content.as_ref()).collect();
-                let mut spans: Vec<Span> = Vec::new();
-                let mut consumed = 0usize;
-                for (start, end) in &hit_ranges {
-                    if *start > consumed {
-                        push_plain_spans(&mut spans, &plain[consumed..*start], &row);
-                    }
-                    push_plain_spans(&mut spans, &plain[*start..*end], &row);
-                    let last = spans.last_mut().expect("pushed above");
-                    last.style = last
-                        .style
-                        .add_modifier(ratatui::style::Modifier::BOLD)
-                        .fg(Color::Black)
-                        .bg(Color::Yellow);
-                    consumed = *end;
-                }
-                push_plain_spans(&mut spans, &plain[consumed..], &row);
-                row.spans = spans;
+        .map(|mut row| {
+            if let Some(search) = &app.search {
+                let source = &transcript.lines[row.source_line];
+                highlight_matches(&mut row, source, &search.query);
             }
-            if highlighted {
-                row.style = row.style.add_modifier(Modifier::REVERSED);
+            if app.highlighted == Some(row.block_index) {
+                row.line.style = row.line.style.add_modifier(Modifier::REVERSED);
             }
-            row
+            row.line
         })
         .collect();
     frame.render_widget(Paragraph::new(lines), pane);
@@ -423,15 +415,11 @@ fn render_footer(frame: &mut Frame, app: &App, transcript: &Transcript, layout: 
             .search
             .as_ref()
             .map(|search| {
-                let hits = search_hits(transcript, &search.query);
-                if hits.is_empty() {
+                let count = search_hits(transcript, &search.query).count();
+                if count == 0 {
                     " · no matches".to_owned()
                 } else {
-                    format!(
-                        " · {}/{}",
-                        search.current.min(hits.len().saturating_sub(1)) + 1,
-                        hits.len()
-                    )
+                    format!(" · {}/{count}", (search.current + 1).min(count))
                 }
             })
             .unwrap_or_default();
