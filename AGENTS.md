@@ -101,6 +101,9 @@ variables. It listens on port 4096 unless `ARABICA__PORT` is set.
 ## Coding Rules
 
 - Keep code, comments, identifiers, and documentation in English.
+- Optimizations must not increase code or architectural complexity. Remove
+  redundant work and state first, reuse existing abstractions, and verify
+  performance gains with repeatable measurements.
 - Prefer explicit typed protocol variants over unstructured payloads.
 - Preserve deterministic event ordering and per-session sequencing.
 - Keep model providers and tool runners behind their existing traits.

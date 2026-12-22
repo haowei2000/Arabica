@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 // MARK: - Composer View
 
@@ -7,6 +8,7 @@ struct ComposerView: View {
     @ObservedObject var model: DesktopModel
     @ObservedObject private var themeManager = ThemeManager.shared
     @FocusState private var isInputFocused: Bool
+    @State private var isDropTargeted = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -20,14 +22,14 @@ struct ComposerView: View {
                                     Image(systemName: "paperclip")
                                         .font(AppFont.sans(10))
                                     Text(file.lastPathComponent)
-                                        .font(AppFont.code(11))
+                                        .font(AppFont.code(12))
                                         .lineLimit(1)
                                     Button {
                                         model.attachedFiles.removeAll { $0 == file }
                                     } label: {
                                         Image(systemName: "xmark")
                                             .font(AppFont.sans(9, weight: .bold))
-                                            .frame(width: 18, height: 18)
+                                            .frame(width: 44, height: 44)
                                             .contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)
@@ -47,7 +49,7 @@ struct ComposerView: View {
 
                 // Input text field
                 TextField(
-                    model.selectedSessionID == nil ? "Draft a message, then create a conversation…" : "Send a message…",
+                    model.selectedSessionID == nil ? "Draft a message…" : "Send a message…",
                     text: $model.draft, axis: .vertical
                 )
                 .textFieldStyle(.plain)
@@ -71,7 +73,8 @@ struct ComposerView: View {
                         Image(systemName: "paperclip")
                             .font(AppFont.sans(13))
                             .foregroundStyle(Palette.muted)
-                            .frame(width: 26, height: 26)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .help("Attach files")
@@ -91,13 +94,16 @@ struct ComposerView: View {
                             Image(systemName: "slash.circle")
                                 .font(AppFont.sans(13))
                                 .foregroundStyle(Palette.muted)
-                                .frame(width: 26, height: 26)
+                                .frame(width: 44, height: 44)
                         }
                         .menuStyle(.borderlessButton)
                         .help("Slash commands")
                     }
 
-                    policyControl
+                    if model.isSessionReady {
+                        let selection = ComposerPolicySelection(options: model.composerConfigurationOptions)
+                        if selection.hasOptions || !model.availableSessionModes.isEmpty { policyControl(selection) }
+                    }
 
                     Spacer(minLength: 4)
 
@@ -110,6 +116,8 @@ struct ComposerView: View {
                                 .padding(.horizontal, 10)
                                 .frame(height: 28)
                                 .background(Color.red.opacity(model.isStopping ? 0.5 : 0.85), in: Capsule())
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .disabled(model.isStopping)
@@ -134,6 +142,8 @@ struct ComposerView: View {
                             .padding(.horizontal, 10)
                             .frame(height: 28)
                             .background(isEnabled ? Palette.ink : Palette.card, in: Capsule())
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .fixedSize()
@@ -146,8 +156,14 @@ struct ComposerView: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
             .background(Palette.composerBg, in: RoundedRectangle(cornerRadius: 14))
-            .overlay(RoundedRectangle(cornerRadius: 14).stroke(Palette.rule, lineWidth: 1))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14)
+                    .stroke(isDropTargeted ? Palette.accent : Palette.rule, lineWidth: isDropTargeted ? 2 : 1)
+            )
             .shadow(color: themeManager.isDark ? Color.clear : Color.black.opacity(0.04), radius: 8, x: 0, y: 2)
+            .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+                handleFileDrop(providers)
+            }
 
             composerStatus
         }
@@ -175,7 +191,7 @@ struct ComposerView: View {
                     .buttonStyle(.link)
             }
             .composerStatusStyle()
-        } else if phase != .ready, phase != .empty {
+        } else if phase != .ready, phase != .empty, phase != .chooseWorkspace {
             HStack(spacing: 6) {
                 Image(systemName: phase.symbol)
                 VStack(alignment: .leading, spacing: 2) {
@@ -198,13 +214,8 @@ struct ComposerView: View {
         }
     }
 
-    private var policySelection: ComposerPolicySelection {
-        ComposerPolicySelection(options: model.composerConfigurationOptions)
-    }
-
-    private var policyControl: some View {
+    private func policyControl(_ selection: ComposerPolicySelection) -> some View {
         let contextID = model.selectedSessionID
-        let selection = policySelection
         let feedback = model.composerConfigurationFeedback
         let failureDetail = feedback.flatMap { $0.kind == .failed ? $0.detail : nil }
         let modes = model.availableSessionModes.compactMap { raw -> ComposerPolicyMenuMode? in
@@ -277,11 +288,37 @@ struct ComposerView: View {
             Task { await model.send() }
         }
     }
+
+    private func handleFileDrop(_ providers: [NSItemProvider]) -> Bool {
+        let matching = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }
+        guard !matching.isEmpty else { return false }
+        for provider in matching {
+            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                let url: URL?
+                if let data = item as? Data {
+                    url = URL(dataRepresentation: data, relativeTo: nil)
+                } else if let droppedURL = item as? URL {
+                    url = droppedURL
+                } else {
+                    url = nil
+                }
+                guard let url, url.isFileURL else { return }
+                var isDirectory: ObjCBool = false
+                guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory),
+                    !isDirectory.boolValue
+                else { return }
+                Task { @MainActor in
+                    model.attachFiles([url])
+                }
+            }
+        }
+        return true
+    }
 }
 
 private extension View {
     func composerStatusStyle() -> some View {
-        font(AppFont.sans(11))
+        font(AppFont.sans(12))
             .foregroundStyle(Palette.muted)
             .padding(.horizontal, 6)
             .padding(.top, 6)

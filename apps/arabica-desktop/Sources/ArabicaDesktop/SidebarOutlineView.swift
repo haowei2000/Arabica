@@ -50,7 +50,7 @@ struct SidebarOutlineView: NSViewRepresentable {
         outline.addTableColumn(column)
         outline.outlineTableColumn = column
         outline.headerView = nil
-        outline.style = .sourceList
+        outline.style = .inset
         outline.selectionHighlightStyle = .regular
         outline.rowSizeStyle = .custom
         outline.rowHeight = 32
@@ -62,7 +62,6 @@ struct SidebarOutlineView: NSViewRepresentable {
         outline.allowsMultipleSelection = false
         outline.allowsEmptySelection = true
         outline.usesAlternatingRowBackgroundColors = false
-        outline.focusRingType = .none
         outline.setAccessibilityLabel("Projects and Conversations")
         outline.setAccessibilityHelp(
             "Use the arrow keys to navigate. Expand a folder to view its conversations. Press Shift-F10 for actions.")
@@ -422,12 +421,6 @@ private final class SidebarTreeRowView: NSTableRowView {
         if selector == #selector(accessibilityPerformShowMenu) { return hasMenu }
         return super.isAccessibilitySelectorAllowed(selector)
     }
-
-    override func drawSelection(in dirtyRect: NSRect) {
-        guard selectionHighlightStyle != .none else { return }
-        NSColor.labelColor.withAlphaComponent(isEmphasized ? 0.085 : 0.055).setFill()
-        NSBezierPath(roundedRect: bounds.insetBy(dx: 2, dy: 1), xRadius: 6, yRadius: 6).fill()
-    }
 }
 
 private final class SidebarTreeCellView: NSTableCellView {
@@ -439,7 +432,6 @@ private final class SidebarTreeCellView: NSTableCellView {
     private var hoverTracking: NSTrackingArea?
     private var hasMenu = false
     private var isHovered = false
-    private var usesSecondaryTitle = false
     var showMenu: (() -> Bool)?
 
     override init(frame frameRect: NSRect) {
@@ -492,10 +484,7 @@ private final class SidebarTreeCellView: NSTableCellView {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     override var backgroundStyle: NSView.BackgroundStyle {
-        didSet {
-            title.textColor = usesSecondaryTitle ? .secondaryLabelColor : .labelColor
-            updateMenuVisibility()
-        }
+        didSet { updateMenuVisibility() }
     }
 
     override func updateTrackingAreas() {
@@ -520,8 +509,7 @@ private final class SidebarTreeCellView: NSTableCellView {
     func configure(_ node: SidebarTreeNode, font: NSFont) {
         title.font = font
         title.stringValue = node.title
-        usesSecondaryTitle = node.kind == .showMore
-        title.textColor = usesSecondaryTitle ? .secondaryLabelColor : .labelColor
+        title.textColor = node.kind == .showMore ? .secondaryLabelColor : .labelColor
         folder.isHidden = node.kind != .project
         folder.image = NSImage(systemSymbolName: "folder", accessibilityDescription: "Folder")
         hasMenu = !node.menuItems.isEmpty
@@ -607,9 +595,9 @@ private func sidebarTreeFont() -> NSFont {
     let size = max(7, 13.5 + ThemeManager.shared.fontSizeDelta)
     let family = ThemeManager.shared.fontNormal.trimmingCharacters(in: .whitespacesAndNewlines)
     switch family.lowercased() {
-    case "", "system", "default": return .systemFont(ofSize: size)
+    case "", "system", "default", "sf pro", "system (sf pro)": return .systemFont(ofSize: size)
     case "system monospaced", "monospaced": return .monospacedSystemFont(ofSize: size, weight: .regular)
-    case "system serif", "serif":
+    case "system serif", "serif", "new york", "new york (serif)", "serif (new york)":
         return NSFont.systemFont(ofSize: size).fontDescriptor.withDesign(.serif).flatMap {
             NSFont(descriptor: $0, size: size)
         } ?? .systemFont(ofSize: size)

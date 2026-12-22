@@ -163,8 +163,13 @@ final class SidebarModelTests: XCTestCase {
     }
 
     func testArchiveAndCloseKeepHistoryAndPerConversationDrafts() async {
-        let model = model()
+        var requests: [String] = []
+        let model = model { method, _ in
+            requests.append(method)
+            return [:]
+        }
         await model.selectSession("a")
+        model.items = [ChatItem(kind: .assistant, text: "Saved")]
         model.draft = "Keep this"
         model.archiveSession("a", archived: true)
         XCTAssertNil(model.selectedSessionID)
@@ -172,12 +177,14 @@ final class SidebarModelTests: XCTestCase {
         model.archiveSession("a", archived: false)
         await model.selectSession("a")
         XCTAssertEqual(model.draft, "Keep this")
+        XCTAssertEqual(model.items.first?.text, "Saved")
         await model.closeSession("a")
         XCTAssertFalse(model.isSessionOpen("a"))
         XCTAssertTrue(model.sessions.contains { $0.id == "a" })
         await model.selectSession("a")
         XCTAssertEqual(model.draft, "Keep this")
         XCTAssertTrue(model.isSessionReady)
+        XCTAssertEqual(requests, ["session/load", "session/close", "session/load"])
     }
 
     func testRecentActivityMovesAnOldConversationToTheTop() {
@@ -349,6 +356,24 @@ final class SidebarModelTests: XCTestCase {
         XCTAssertTrue(second.canArchiveSession("a"))
         first.closeWindow()
         XCTAssertTrue(second.canRemoveProject("/tmp/project-a"))
+    }
+
+    func testLateListFailureCannotReplaceNewerSessionFeedback() async {
+        let started = expectation(description: "Refresh started")
+        var completion: CheckedContinuation<[String: Any], Error>?
+        let model = model { _, _ in
+            try await withCheckedThrowingContinuation {
+                completion = $0
+                started.fulfill()
+            }
+        }
+        let refresh = Task { await model.refreshSessions() }
+        await fulfillment(of: [started], timeout: 1)
+        model.sessions[0].title = "Renamed"
+        model.errorText = "Newer feedback"
+        completion?.resume(throwing: ACPError.invalidResponse)
+        await refresh.value
+        XCTAssertEqual(model.errorText, "Newer feedback")
     }
 
     func testLateRefreshCannotOverwriteAConfirmedRename() async {

@@ -38,10 +38,11 @@ development, `swift build` and `swift test` work independently; set
 running the Swift executable outside the application bundle.
 
 Choose a workspace folder, create a conversation, and send a message. Previous
-sessions can be found with the toolbar search and loaded or resumed. The native
-window toolbar groups Toggle Sidebar, Search Conversations, Open Workspace, and
-Choose Workspace. Option-Command-S toggles the sidebar; Shift-Command-F opens
-search, and Command-O opens a workspace folder. Drafts and attachments
+sessions can be loaded or resumed. Shift-Command-F filters conversations by
+title, project, path, or ID. In an open conversation, use **Filter messages**
+to narrow the feed to matching user and assistant messages. Clear the query
+to return to the full feed. Option-Command-S toggles the sidebar and
+Command-O opens a workspace folder. Drafts and attachments
 are kept separately for each conversation while the app is running. Streaming
 replies follow the latest message until you scroll back; **Jump to Latest**
 resumes following the conversation. ACP v1 tool calls show

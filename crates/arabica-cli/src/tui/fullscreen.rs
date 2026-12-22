@@ -1,0 +1,446 @@
+use super::*;
+
+pub(super) struct FullscreenLayout {
+    pub(super) sections: Vec<Rect>,
+    editor: EditorLayout,
+    pub(super) divider_index: Option<usize>,
+    pub(super) tail_index: Option<usize>,
+    pub(super) input_index: usize,
+    pub(super) hints_index: Option<usize>,
+    pub(super) status_index: Option<usize>,
+}
+
+pub(super) fn permission_lines(
+    prompt: &str,
+    selected: usize,
+    width: usize,
+) -> (bool, Vec<Line<'static>>) {
+    let width = width.max(1);
+    let option_width = PERMISSION_OPTIONS
+        .iter()
+        .enumerate()
+        .map(|(index, label)| {
+            let label = if index == selected {
+                format!(" [{label}] ")
+            } else {
+                format!("  {label}  ")
+            };
+            UnicodeWidthStr::width(label.as_str())
+        })
+        .sum::<usize>();
+    let horizontal_width = UnicodeWidthStr::width(prompt) + 2 + option_width;
+    if horizontal_width <= width {
+        let mut spans = vec![
+            Span::styled(prompt.to_owned(), theme::tool()),
+            Span::raw("  "),
+        ];
+        spans.extend(PERMISSION_OPTIONS.iter().enumerate().map(|(index, label)| {
+            let label = if index == selected {
+                format!(" [{label}] ")
+            } else {
+                format!("  {label}  ")
+            };
+            let style = if index == selected {
+                Style::default().fg(Color::Black).bg(Color::Cyan)
+            } else {
+                theme::muted()
+            };
+            Span::styled(label, style)
+        }));
+        return (false, vec![Line::from(spans)]);
+    }
+
+    let mut lines = wrap_styled(prompt, width, theme::tool());
+    for (index, label) in PERMISSION_OPTIONS.iter().enumerate() {
+        let selected = index == selected;
+        let marker = if selected { "> " } else { "  " };
+        let style = if selected {
+            Style::default().fg(Color::Black).bg(Color::Cyan)
+        } else {
+            theme::muted()
+        };
+        let option_lines = wrap_styled(label, width.saturating_sub(2).max(1), style);
+        for (row, line) in option_lines.into_iter().enumerate() {
+            let prefix = if row == 0 { marker } else { "  " };
+            let mut spans = vec![Span::styled(prefix.to_owned(), style)];
+            spans.extend(line.spans);
+            lines.push(Line::from(spans));
+        }
+    }
+    lines.extend(wrap_styled(
+        "↑↓ choose · Enter · y/a/n/v · Esc · Ctrl+C",
+        width,
+        theme::muted(),
+    ));
+    (true, lines)
+}
+
+pub(super) fn fullscreen_layout(area: Rect, app: &App) -> FullscreenLayout {
+    let editor = layout_editor(&app.input, app.cursor, area.width as usize);
+    let permission = app
+        .permission_prompt
+        .as_ref()
+        .map(|prompt| permission_lines(prompt, app.permission_choice, area.width as usize));
+    let permission_vertical = permission.as_ref().is_some_and(|(vertical, _)| *vertical);
+    let permission_rows = permission
+        .as_ref()
+        .map(|(_, lines)| lines.len())
+        .unwrap_or(1);
+    let mut input_height = composer_height(area.height as usize, editor.rows.len());
+    if permission_vertical {
+        input_height = input_height.min(
+            (area.height as usize)
+                .saturating_sub(permission_rows)
+                .max(1),
+        );
+    }
+    let mut constraints = vec![Constraint::Min(1)];
+    let mut next = 1;
+    let has_permission = permission.is_some();
+    let divider_index = if !permission_vertical && area.height >= 3 {
+        let index = next;
+        constraints.push(Constraint::Length(1));
+        next += 1;
+        Some(index)
+    } else {
+        None
+    };
+    let tail_index = if has_permission || area.height >= 4 {
+        let index = next;
+        constraints.push(Constraint::Length(if permission_vertical {
+            permission_rows.min(area.height.saturating_sub(1) as usize) as u16
+        } else {
+            1
+        }));
+        next += 1;
+        Some(index)
+    } else {
+        None
+    };
+    let input_index = next;
+    constraints.push(Constraint::Length(input_height as u16));
+    next += 1;
+    let hints_index = if !permission_vertical && area.height as usize > next {
+        let index = next;
+        constraints.push(Constraint::Length(1));
+        next += 1;
+        Some(index)
+    } else {
+        None
+    };
+    let status_index = if !permission_vertical && area.height as usize > next {
+        let index = next;
+        constraints.push(Constraint::Length(1));
+        Some(index)
+    } else {
+        None
+    };
+    FullscreenLayout {
+        sections: Layout::vertical(constraints).split(area).to_vec(),
+        editor,
+        divider_index,
+        tail_index,
+        input_index,
+        hints_index,
+        status_index,
+    }
+}
+
+/// Draws the bottom viewport: streaming tail, completion hint, input row,
+/// status line.
+pub(super) fn draw(
+    terminal: &mut DefaultTerminal,
+    app: &App,
+    transcript: &Transcript,
+) -> io::Result<()> {
+    let size = terminal.size().ok();
+    let area = size
+        .map(|size| Rect::new(0, 0, size.width, size.height))
+        .unwrap_or(Rect::new(0, 0, 80, 24));
+    LAST_WIDTH.store(area.width as usize, std::sync::atomic::Ordering::Relaxed);
+    LAST_PANE_ROWS.store(
+        fullscreen_layout(area, app).sections[0].height as usize,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    // Fence the frame in a synchronized-update pair (CSI ?2026): the
+    // terminal applies the whole repaint atomically, so fast frames never
+    // tear mid-draw. Terminals without support recover via the spec's
+    // timeout. Codex CLI and Claude Code fence the same way.
+    io::stdout().sync_update(|_| {
+        terminal
+            .draw(|frame| render_fullscreen(frame, app, transcript))
+            .map(|_| ())
+    })?
+}
+
+/// Fullscreen layout: scrolling history pane on top, Claude-style divider
+/// pinned above the bottom editor block, editor + hints + status at the
+/// bottom. The highlight (reverse video) is applied here, at render time.
+pub(super) fn render_fullscreen(frame: &mut Frame, app: &App, transcript: &Transcript) {
+    let area = frame.area();
+    let layout = fullscreen_layout(area, app);
+    let sections = &layout.sections;
+
+    let offset = render_history(frame, app, transcript, sections[0]);
+    render_tail(frame, app, &layout, offset);
+    render_editor(frame, app, &layout);
+    render_footer(frame, app, transcript, &layout);
+}
+
+fn render_history(frame: &mut Frame, app: &App, transcript: &Transcript, pane: Rect) -> usize {
+    let visible_rows = pane.height as usize;
+    let width = pane.width as usize;
+    let all = 0..transcript.lines.len();
+    // Two panes cover bottom clamping and the streaming tail's offset budget.
+    let context = 2 * visible_rows;
+    let rows: Vec<_> = if app.scroll_pinned {
+        let mut tail: Vec<_> = wrapped_rows(transcript, width, all)
+            .rev()
+            .take(context)
+            .collect();
+        tail.reverse();
+        tail
+    } else if let Some(anchor) = app.scroll_anchor
+        // A completed tool can replace its running summary with shorter text.
+        && (anchor.byte_offset == 0 || anchor.byte_offset < plain_text(&transcript.lines[anchor.source_line]).len())
+    {
+        // Each source line fills at least one display row, even after a resize.
+        let line = anchor.source_line;
+        wrapped_rows(
+            transcript,
+            width,
+            line.saturating_sub(context)..line + visible_rows,
+        )
+        .collect()
+    } else {
+        display_rows(transcript, width)
+    };
+    let offset = first_visible_row(app, &rows, visible_rows);
+    let lines: Vec<Line> = rows
+        .into_iter()
+        .skip(offset)
+        .take(visible_rows)
+        .map(|mut row| {
+            if let Some(search) = &app.search {
+                let source = &transcript.lines[row.source_line];
+                highlight_matches(&mut row, source, &search.query);
+            }
+            if app.highlighted == Some(row.block_index) {
+                row.line.style = row.line.style.add_modifier(Modifier::REVERSED);
+            }
+            row.line
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines), pane);
+
+    offset
+}
+
+fn render_tail(frame: &mut Frame, app: &App, layout: &FullscreenLayout, offset: usize) {
+    let sections = &layout.sections;
+    let divider_index = layout.divider_index;
+    let tail_index = layout.tail_index;
+    // ---- divider ----
+    if let Some(divider_index) = divider_index {
+        let divider = "\u{2500}".repeat(sections[divider_index].width as usize);
+        frame.render_widget(
+            Paragraph::new(Line::styled(divider, theme::muted())),
+            sections[divider_index],
+        );
+    }
+
+    // ---- row: streaming tail / completion / permission prompt ----
+    if let Some(tail_index) = tail_index
+        && let Some(prompt) = &app.permission_prompt
+    {
+        let (_, lines) = permission_lines(
+            prompt,
+            app.permission_choice,
+            sections[tail_index].width as usize,
+        );
+        frame.render_widget(Paragraph::new(lines), sections[tail_index]);
+    } else if let Some(tail_index) = tail_index
+        && let Some(completion) = &app.completion
+    {
+        let candidates = completion_spans(completion, sections[tail_index].width as usize);
+        frame.render_widget(Paragraph::new(Line::from(candidates)), sections[tail_index]);
+    } else if let Some(tail_index) = tail_index
+        && app.busy
+        && !app.live.is_empty()
+    {
+        // Assistant text streams here; thinking streams inside the
+        // history pane below.
+        let tail = live_tail(&app.live, sections[tail_index].width as usize);
+        frame.render_widget(
+            Paragraph::new(Line::styled(tail, theme::base())),
+            sections[tail_index],
+        );
+    }
+
+    // Streaming thinking grows inside the history pane: its tail renders
+    // as the pane's bottom rows, dim, before being folded into a summary
+    // block on flush.
+    if app.busy && !app.live_reasoning.is_empty() {
+        let width = sections[0].width.max(1) as usize;
+        let pane_rows = sections[0].height as usize;
+        let tail: String = {
+            let budget = width
+                .saturating_mul(pane_rows.saturating_sub(offset))
+                .max(width);
+            app.live_reasoning
+                .chars()
+                .rev()
+                .take(budget * 2)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect()
+        };
+        let wrapped: Vec<Line> = wrap_styled(&tail, width, theme::muted())
+            .into_iter()
+            .take(pane_rows.saturating_sub(offset))
+            .collect();
+        let pane = sections[0];
+        let tail_rows = wrapped.len() as u16;
+        let tail_area = ratatui::layout::Rect {
+            x: pane.x,
+            y: pane.y + pane.height.saturating_sub(tail_rows),
+            width: pane.width,
+            height: tail_rows,
+        };
+        frame.render_widget(ratatui::widgets::Clear, tail_area);
+        frame.render_widget(Paragraph::new(wrapped), tail_area);
+    }
+}
+
+fn render_editor(frame: &mut Frame, app: &App, layout: &FullscreenLayout) {
+    let area = frame.area();
+    let editor = &layout.editor;
+    let input_area = layout.sections[layout.input_index];
+    let editor_start = if input_area.height == 0 {
+        0
+    } else {
+        editor
+            .cursor_row
+            .saturating_add(1)
+            .saturating_sub(input_area.height as usize)
+    };
+    let editor_end = (editor_start + input_area.height as usize).min(editor.rows.len());
+    let editor_lines = editor.rows[editor_start..editor_end]
+        .iter()
+        .map(|row| {
+            if let Some(content) = row.strip_prefix("❯ ") {
+                Line::from(vec![
+                    Span::styled("❯ ".to_owned(), theme::user()),
+                    Span::raw(content.to_owned()),
+                ])
+            } else if let Some(content) = row.strip_prefix('❯') {
+                Line::from(vec![
+                    Span::styled("❯".to_owned(), theme::user()),
+                    Span::raw(content.to_owned()),
+                ])
+            } else {
+                let content = row
+                    .strip_prefix("  ")
+                    .or_else(|| row.strip_prefix(' '))
+                    .unwrap_or(row);
+                Line::from(vec![
+                    Span::styled(row[..row.len() - content.len()].to_owned(), theme::user()),
+                    Span::raw(content.to_owned()),
+                ])
+            }
+        })
+        .collect::<Vec<_>>();
+    frame.render_widget(Paragraph::new(editor_lines), input_area);
+    let cursor_x = (input_area.x as usize + editor.cursor_column)
+        .min(area.width.saturating_sub(1) as usize) as u16;
+    if input_area.height > 0 && app.permission_prompt.is_none() {
+        let cursor_y = input_area.y + (editor.cursor_row - editor_start) as u16;
+        frame.set_cursor_position((cursor_x, cursor_y));
+    }
+}
+
+fn render_footer(frame: &mut Frame, app: &App, transcript: &Transcript, layout: &FullscreenLayout) {
+    let sections = &layout.sections;
+    let hints_index = layout.hints_index;
+    let status_index = layout.status_index;
+    // ---- hints row ----
+    if let Some(hints_index) = hints_index {
+        let width = sections[hints_index].width;
+        let mut hints = if app.permission_prompt.is_some() {
+            " ↑↓ choose · Enter confirm · Esc deny · Ctrl+C cancel · y once · a session · n deny · v deny session"
+        } else if app.completion.is_some() {
+            " ↑↓ choose · Tab/Enter accept · Esc close"
+        } else if app.resume_pick {
+            " Number or ID prefix · Esc cancel"
+        } else if app.search.is_some() {
+            " F3 next · Shift+F3 previous · Esc close"
+        } else if app.highlighted.is_some() && !app.busy {
+            " ↑↓ block · Enter/c copy · Esc close · Ctrl+End latest"
+        } else if app.busy {
+            " Ctrl+C stop · Enter queue · Ctrl+End latest"
+        } else if app.keyboard_enhanced {
+            " Enter send · /help · Ctrl+C clear/exit · Shift+Enter newline · ↑↓ history · Ctrl+End latest"
+        } else {
+            " Enter send · /help · Ctrl+C clear/exit · Ctrl+J newline · ↑↓ history · Ctrl+End latest"
+        };
+        while hints.width() > usize::from(width) {
+            let Some((shorter, _)) = hints.rsplit_once(" · ") else {
+                break;
+            };
+            hints = shorter;
+        }
+        frame.render_widget(
+            Paragraph::new(Line::styled(hints, theme::muted())),
+            sections[hints_index],
+        );
+    }
+
+    // ---- status row ----
+    if let Some(status_index) = status_index {
+        let new_blocks = app
+            .new_output_baseline
+            .map(|baseline| transcript.blocks.len().saturating_sub(baseline))
+            .unwrap_or(0);
+        let new_output = if !app.scroll_pinned && new_blocks > 0 {
+            format!(" · ↓ {new_blocks} new")
+        } else {
+            String::new()
+        };
+        let search_status = app
+            .search
+            .as_ref()
+            .map(|search| {
+                let count = search_hits(transcript, &search.query).count();
+                if count == 0 {
+                    " · no matches".to_owned()
+                } else {
+                    format!(" · {}/{count}", (search.current + 1).min(count))
+                }
+            })
+            .unwrap_or_default();
+        let queued_status = app.queued.front().map_or_else(String::new, |next| {
+            let preview: String = next
+                .trim()
+                .chars()
+                .take(24)
+                .take_while(|ch| !ch.is_control())
+                .collect();
+            format!(" · {} queued · Next: {preview}", app.queued.len())
+        });
+        let verbose_status = if app.verbose { " · verbose" } else { "" };
+        let thinking_status = if app.show_thinking {
+            ""
+        } else {
+            " · thinking hidden"
+        };
+        let status = format!(
+            " {}{search_status}{queued_status}{verbose_status}{thinking_status}{new_output}",
+            app.status
+        );
+        frame.render_widget(
+            Paragraph::new(Line::styled(status, theme::muted())),
+            sections[status_index],
+        );
+    }
+}

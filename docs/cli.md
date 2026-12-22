@@ -197,9 +197,14 @@ when the draft is empty. Ctrl+D deletes the character after the cursor, or
 exits when the draft is empty. Ctrl+A/E move to the current line's start/end,
 Ctrl+←/→ move by word, Ctrl+U/K delete from the cursor to the current line's
 start/end, and Ctrl+W or Ctrl+Backspace deletes the word before the cursor.
-Messages typed during a run are queued for the next turn. `/help` lists
-commands. `/session` shows the current session and model. `/diff` reports the agent's net file changes this session, as unified
-diffs, and marks files that have changed on disk since the agent's last write.
+Press Enter during a run to queue a message. The next message sends only after
+the current run completes successfully. On failure or cancellation, queued
+messages and any unfinished input return to the editor as one draft, separated
+by blank lines. Review it before sending.
+
+`/help` lists commands. `/session` shows the current session and model. `/diff`
+reports the agent's net file changes this session as unified diffs and marks
+files that have changed on disk since the agent's last write.
 `/undo` reverts the agent's most recent write call (`write_file`, `edit_files`,
 or `delete_file`; one `edit_files` call counts as one change even when it edits
 several files). Undo is all-or-nothing per call: when any file it touched no

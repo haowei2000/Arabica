@@ -27,6 +27,7 @@ use arabica_runtime::{
     PermissionDecision, PermissionRequest, RunCancellation, RunControl, ToolPermissionGate,
 };
 use arabica_session::{DispatchControl, EventVisibility, FanOutObserver, SessionEventObserver};
+use base64::Engine as _;
 use crossterm::SynchronizedUpdate as _;
 use crossterm::event::{self, Event as InputEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
@@ -109,20 +110,6 @@ mod theme {
 // ---------------------------------------------------------------------------
 // Buffered output helpers
 // ---------------------------------------------------------------------------
-
-/// Copies `line` into an owned `Line`, preserving both span styles and the
-/// line style. `Line::from(spans)` would drop `line.style`, which is where
-/// `wrap_styled`/`Line::styled` put the theme color of most transcript rows.
-fn paint_row(line: &Line) -> Line<'static> {
-    let mut rebuilt = Line::from(
-        line.spans
-            .iter()
-            .map(|span| Span::styled(span.content.to_string(), span.style))
-            .collect::<Vec<_>>(),
-    );
-    rebuilt.style = line.style;
-    rebuilt
-}
 
 struct EditorLayout {
     rows: Vec<String>,
@@ -324,33 +311,41 @@ struct DisplayRow {
     byte_offset: usize,
 }
 
+impl DisplayRow {
+    fn end_byte(&self) -> usize {
+        self.byte_offset
+            + self
+                .line
+                .spans
+                .iter()
+                .map(|span| span.content.len())
+                .sum::<usize>()
+    }
+}
+
 fn wrap_line_for_display(
-    line: &Line<'_>,
+    line: &Line<'static>,
     width: usize,
     block_index: usize,
     source_line: usize,
 ) -> Vec<DisplayRow> {
     let width = width.max(1);
-    let plain: String = line
+    let row = |line, byte_offset| DisplayRow {
+        line,
+        block_index,
+        source_line,
+        byte_offset,
+    };
+    if line
         .spans
         .iter()
-        .map(|span| span.content.as_ref())
-        .collect();
-    if plain == "─" {
-        return vec![DisplayRow {
-            line: Line::styled("─".repeat(width), line.style),
-            block_index,
-            source_line,
-            byte_offset: 0,
-        }];
+        .flat_map(|span| span.content.chars())
+        .eq(['─'])
+    {
+        return vec![row(Line::styled("─".repeat(width), line.style), 0)];
     }
-    if plain.is_empty() {
-        return vec![DisplayRow {
-            line: paint_row(line),
-            block_index,
-            source_line,
-            byte_offset: 0,
-        }];
+    if line.width() <= width {
+        return vec![row(line.clone(), 0)];
     }
 
     let mut rows = Vec::new();
@@ -364,12 +359,7 @@ fn wrap_line_for_display(
             if row_width > 0 && row_width + grapheme_width > width {
                 let mut rendered = Line::from(std::mem::take(&mut spans));
                 rendered.style = line.style;
-                rows.push(DisplayRow {
-                    line: rendered,
-                    block_index,
-                    source_line,
-                    byte_offset: row_start,
-                });
+                rows.push(row(rendered, row_start));
                 row_width = 0;
                 row_start = byte_offset;
             }
@@ -383,58 +373,33 @@ fn wrap_line_for_display(
     }
     let mut rendered = Line::from(spans);
     rendered.style = line.style;
-    rows.push(DisplayRow {
-        line: rendered,
-        block_index,
-        source_line,
-        byte_offset: row_start,
-    });
+    rows.push(row(rendered, row_start));
     rows
 }
 
-fn display_rows(transcript: &Transcript, width: usize) -> Vec<DisplayRow> {
-    let mut rows = Vec::new();
-    for (block_index, (start, end)) in transcript.blocks.iter().enumerate() {
-        for source_line in *start..*end {
-            rows.extend(wrap_line_for_display(
+fn wrapped_rows(
+    transcript: &Transcript,
+    width: usize,
+    lines: std::ops::Range<usize>,
+) -> impl DoubleEndedIterator<Item = DisplayRow> + '_ {
+    let blocks = &transcript.blocks;
+    let first = blocks.partition_point(|&(_, end)| end <= lines.start);
+    let last = blocks.partition_point(|&(start, _)| start < lines.end);
+    (first..last).flat_map(move |block_index| {
+        let (start, end) = blocks[block_index];
+        (start.max(lines.start)..end.min(lines.end)).flat_map(move |source_line| {
+            wrap_line_for_display(
                 &transcript.lines[source_line],
                 width,
                 block_index,
                 source_line,
-            ));
-        }
-    }
-    rows
+            )
+        })
+    })
 }
 
-/// Splits `text` into styled spans following the source line's span
-/// layout: styles are copied from the original spans proportionally by
-/// walking both texts in step. Used by search-hit rendering, which
-/// rebuilds a row with highlight segments.
-fn push_plain_spans(spans: &mut Vec<Span>, text: &str, source: &Line) {
-    let source_text: Vec<char> = source
-        .spans
-        .iter()
-        .flat_map(|span| span.content.chars().collect::<Vec<_>>())
-        .collect();
-    let mut styles = Vec::new();
-    for span in &source.spans {
-        for _ in 0..span.content.chars().count() {
-            styles.push(span.style);
-        }
-    }
-    for (offset, ch) in text.chars().enumerate() {
-        let style = styles
-            .get(source_text.len().saturating_sub(1).min(offset))
-            .copied()
-            .unwrap_or_default();
-        match spans.last_mut() {
-            Some(last) if last.style == style => {
-                last.content.to_mut().push(ch);
-            }
-            _ => spans.push(Span::styled(ch.to_string(), style)),
-        }
-    }
+fn display_rows(transcript: &Transcript, width: usize) -> Vec<DisplayRow> {
+    wrapped_rows(transcript, width, 0..transcript.lines.len()).collect()
 }
 
 /// Replaces a one-row block's line in place (the running ⏺ line flipping
@@ -453,40 +418,14 @@ fn flip_tool_line(transcript: &mut Transcript, block: usize, line: Line<'static>
     true
 }
 
-/// Minimal standard base64 encoder for OSC 52 clipboard payloads.
 fn base64(data: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    for chunk in data.chunks(3) {
-        let b0 = u32::from(chunk[0]);
-        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
-        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(ALPHABET[(triple >> 18) as usize & 0x3f] as char);
-        out.push(ALPHABET[(triple >> 12) as usize & 0x3f] as char);
-        out.push(if chunk.len() > 1 {
-            ALPHABET[(triple >> 6) as usize & 0x3f] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            ALPHABET[triple as usize & 0x3f] as char
-        } else {
-            '='
-        });
-    }
-    out
+    base64::engine::general_purpose::STANDARD.encode(data)
 }
 
-/// Copies a block's plain text to the system clipboard: OSC 52 first (SSH
-/// transparent), then the platform command as fallback (macOS `pbcopy`,
-/// Linux `wl-copy`/`xclip`, Windows `clip.exe`). Returns the copied lines.
-fn copy_block_to_clipboard(transcript: &Transcript, block: usize) -> std::io::Result<usize> {
+/// OSC 52 has no acknowledgement. Only the local helper can confirm a copy.
+fn copy_block_to_clipboard(transcript: &Transcript, block: usize) -> io::Result<()> {
     use std::io::Write;
-    let (start, end) = match transcript.blocks.get(block) {
-        Some(span) => *span,
-        None => return Ok(0),
-    };
+    let (start, end) = transcript.blocks[block];
     let text = transcript
         .copy_texts
         .get(block)
@@ -495,12 +434,7 @@ fn copy_block_to_clipboard(transcript: &Transcript, block: usize) -> std::io::Re
         .unwrap_or_else(|| {
             transcript.lines[start..end]
                 .iter()
-                .map(|line| {
-                    line.spans
-                        .iter()
-                        .map(|span| span.content.to_string())
-                        .collect::<String>()
-                })
+                .map(plain_text)
                 .collect::<Vec<_>>()
                 .join("\n")
         });
@@ -520,22 +454,17 @@ fn copy_block_to_clipboard(transcript: &Transcript, block: usize) -> std::io::Re
     };
     #[cfg(windows)]
     let command = "clip";
-    if let Ok(mut child) = std::process::Command::new(
-        command
-            .split_whitespace()
-            .next()
-            .expect("command has a program"),
-    )
-    .args(command.split_whitespace().skip(1))
-    .stdin(std::process::Stdio::piped())
-    .spawn()
-    {
-        if let Some(stdin) = child.stdin.as_mut() {
-            let _ = stdin.write_all(text.as_bytes());
-        }
-        let _ = child.wait();
+    let mut args = command.split_whitespace();
+    let mut child = std::process::Command::new(args.next().unwrap())
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    let write = child.stdin.take().unwrap().write_all(text.as_bytes());
+    if !child.wait()?.success() {
+        return Err(io::Error::other("clipboard helper failed"));
     }
-    Ok(text.lines().count().max(1))
+    write
 }
 
 /// Moves the scroll anchor one block up or down. The highlight itself is
@@ -567,7 +496,8 @@ fn navigate_blocks(transcript: &Transcript, app: &mut App, up: bool) {
         .iter()
         .position(|row| row.block_index == target)
         .unwrap_or(0);
-    app.set_scroll_anchor(&rows, target_row.saturating_sub(visible_rows / 4));
+    let top = target_row.saturating_sub(visible_rows / 4);
+    app.set_scroll_anchor(rows.get(top), top);
     // Navigating to the last block when it already fills the pane means
     // "follow the bottom" again, the way every chat UI behaves.
     app.scroll_pinned = target == count - 1 && (target_row + visible_rows) >= rows.len();
@@ -593,15 +523,7 @@ fn first_visible_row(app: &App, rows: &[DisplayRow], visible_rows: usize) -> usi
                 row.block_index == anchor.block_index
                     && row.source_line == anchor.source_line
                     && row.byte_offset <= anchor.byte_offset
-                    && anchor.byte_offset
-                        < row.byte_offset
-                            + row
-                                .line
-                                .spans
-                                .iter()
-                                .map(|span| span.content.len())
-                                .sum::<usize>()
-                                .max(1)
+                    && anchor.byte_offset < row.end_byte().max(row.byte_offset + 1)
             })
         });
         anchored.unwrap_or(app.scroll_offset_rows).min(max_scroll)
@@ -622,12 +544,11 @@ fn scroll_by(app: &mut App, transcript: &Transcript, visible_rows: usize, delta:
     if app.scroll_pinned && next < max_scroll {
         app.new_output_baseline = Some(transcript.blocks.len());
     }
-    app.set_scroll_anchor(&rows, next as usize);
+    app.set_scroll_anchor(rows.get(next as usize), next as usize);
     app.scroll_pinned = next >= max_scroll;
     if app.scroll_pinned {
         app.new_output_baseline = None;
     }
-    app.release_search_anchor();
 }
 
 fn print_block(transcript: &mut Transcript, text: &str, style: Style) {
@@ -946,17 +867,13 @@ struct Search {
     query: String,
     /// Index into the flattened match list the view is anchored to.
     current: usize,
-    /// While set, the view stays locked to `current`'s match; scrolling or
-    /// typing releases the lock (F3/Shift+F3 re-engages it).
-    pinned: bool,
 }
 
-/// One match: (line index, byte range within the line's plain text).
+/// Source line and byte offset of a search match.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct SearchHit {
     line: usize,
     start_byte: usize,
-    end_byte: usize,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -966,86 +883,86 @@ struct ScrollAnchor {
     byte_offset: usize,
 }
 
-/// Case-insensitive substring matches of `query` within a single line's
-/// plain text (byte offsets, safe on char boundaries for ASCII queries and
-/// computed on char boundaries for any query).
-fn line_matches(line_text: &str, query: &str) -> Vec<(usize, usize)> {
-    let lower_line = line_text.to_lowercase();
-    let lower_query = query.to_lowercase();
-    let mut hits = Vec::new();
+fn plain_text<'a>(line: &'a Line<'_>) -> std::borrow::Cow<'a, str> {
+    match line.spans.as_slice() {
+        [span] => span.content.as_ref().into(),
+        spans => spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect::<String>()
+            .into(),
+    }
+}
+
+fn line_matches(text: &str, lower_query: &str) -> Vec<(usize, usize)> {
     if lower_query.is_empty() {
-        return hits;
+        return Vec::new();
     }
-    let mut from = 0;
-    while let Some(relative) = lower_line[from..].find(&lower_query) {
-        let start = from + relative;
-        let end = start + lower_query.len();
-        // Byte offsets may split multi-byte chars after lowercasing; snap
-        // both ends to char boundaries of the original text.
-        let is_boundary = |b: usize| line_text.is_char_boundary(b);
-        if is_boundary(start) && is_boundary(end) {
-            hits.push((start, end));
-        }
-        from = end.max(start + 1);
-    }
-    hits
+    text.to_lowercase()
+        .match_indices(lower_query)
+        .map(|(start, matched)| (start, start + matched.len()))
+        // Lowercasing can change byte lengths. Only slice at original boundaries.
+        .filter(|&(start, end)| text.is_char_boundary(start) && text.is_char_boundary(end))
+        .collect()
 }
 
 /// All hits of `query` across the transcript, in order.
-fn search_hits(transcript: &Transcript, query: &str) -> Vec<SearchHit> {
-    let mut hits = Vec::new();
-    for (line_index, line) in transcript.lines.iter().enumerate() {
-        let text: String = line
-            .spans
-            .iter()
-            .map(|span| span.content.to_string())
-            .collect();
-        for (start, end) in line_matches(&text, query) {
-            hits.push(SearchHit {
-                line: line_index,
-                start_byte: start,
-                end_byte: end,
-            });
-        }
-    }
-    hits
+fn search_hits<'a>(
+    transcript: &'a Transcript,
+    query: &'a str,
+) -> impl Iterator<Item = SearchHit> + 'a {
+    transcript
+        .lines
+        .iter()
+        .enumerate()
+        .flat_map(move |(line, text)| {
+            line_matches(&plain_text(text), query)
+                .into_iter()
+                .map(move |(start_byte, _)| SearchHit { line, start_byte })
+        })
 }
 
-fn display_hit_ranges(
-    transcript: &Transcript,
-    row: &DisplayRow,
-    query: &str,
-) -> Vec<(usize, usize)> {
-    let source = &transcript.lines[row.source_line];
-    let source_text: String = source
-        .spans
-        .iter()
-        .map(|span| span.content.as_ref())
-        .collect();
-    let display_text: String = row
-        .line
-        .spans
-        .iter()
-        .map(|span| span.content.as_ref())
-        .collect();
-    let row_end = row.byte_offset + display_text.len();
-    line_matches(&source_text, query)
-        .into_iter()
-        .filter_map(|(start, end)| {
-            let visible_start = start.max(row.byte_offset);
-            let visible_end = end.min(row_end);
-            (visible_start < visible_end).then_some((
-                visible_start - row.byte_offset,
-                visible_end - row.byte_offset,
-            ))
-        })
-        .collect()
+/// Match against source text so a hit may cross both span and row boundaries.
+fn highlight_matches(row: &mut DisplayRow, source: &Line, query: &str) {
+    let matches = line_matches(&plain_text(source), query);
+    let mut offset = row.byte_offset;
+    let mut hits = &matches[matches.partition_point(|&(_, end)| end <= offset)..];
+    if hits
+        .first()
+        .is_none_or(|&(start, _)| start >= row.end_byte())
+    {
+        return;
+    }
+    let mut spans: Vec<Span> = Vec::new();
+    for span in &row.line.spans {
+        for ch in span.content.chars() {
+            let mut style = span.style;
+            if let Some(&(start, end)) = hits.first() {
+                if offset >= start {
+                    style = style
+                        .add_modifier(Modifier::BOLD)
+                        .fg(Color::Black)
+                        .bg(Color::Yellow);
+                }
+                if offset + ch.len_utf8() >= end {
+                    hits = &hits[1..];
+                }
+            }
+            match spans.last_mut() {
+                Some(last) if last.style == style => last.content.to_mut().push(ch),
+                _ => spans.push(Span::styled(ch.to_string(), style)),
+            }
+            offset += ch.len_utf8();
+        }
+    }
+    row.line.spans = spans;
 }
 
 const COMMANDS: &[&str] = &[
     "/context",
     "/diff",
     "/exit",
+    "/find",
     "/help",
     "/model",
     "/policy",
@@ -1298,84 +1215,50 @@ impl Default for App {
 impl App {
     /// Starts (or restarts) a search with `query`, anchored at the first
     /// match.
-    fn start_search(&mut self, transcript: &Transcript, query: String) {
-        if query.is_empty() {
-            self.search = None;
-            return;
+    fn start_search(&mut self, transcript: &Transcript, query: &str) {
+        let query = query.to_lowercase();
+        if let Some(hit) = search_hits(transcript, &query).next() {
+            if self.scroll_pinned {
+                self.new_output_baseline = Some(transcript.blocks.len());
+            }
+            self.jump_search_to_visible(transcript, &hit);
         }
-        self.search = Some(Search {
-            query,
-            current: 0,
-            pinned: true,
-        });
-        if self.scroll_pinned {
-            self.new_output_baseline = Some(transcript.blocks.len());
-        }
-        self.jump_search_to_visible(transcript);
+        self.search = Some(Search { query, current: 0 });
     }
 
-    /// Moves to the next (down=false→previous) match.
+    /// Cycle through matches in either direction.
     fn step_search(&mut self, transcript: &Transcript, forward: bool) {
         let Some(search) = self.search.as_mut() else {
             return;
         };
-        let hits = search_hits(transcript, &search.query);
+        let hits: Vec<_> = search_hits(transcript, &search.query).collect();
         if hits.is_empty() {
             return;
         }
-        search.current = if forward {
-            (search.current + 1) % hits.len()
-        } else {
-            search.current.checked_sub(1).unwrap_or(hits.len() - 1)
-        };
-        search.pinned = true;
-        self.jump_search_to_visible(transcript);
-    }
-
-    /// Drops the search's hold on the scroll position without forgetting
-    /// the query, so F3/Shift+F3 can re-anchor to another match later.
-    fn release_search_anchor(&mut self) {
-        if let Some(search) = self.search.as_mut() {
-            search.pinned = false;
-        }
+        let delta = if forward { 1 } else { hits.len() - 1 };
+        search.current = (search.current + delta) % hits.len();
+        let hit = &hits[search.current];
+        self.jump_search_to_visible(transcript, hit);
     }
 
     /// Pins the scroll so the current match's row is on screen.
-    fn jump_search_to_visible(&mut self, transcript: &Transcript) {
-        let Some(search) = self.search.as_ref() else {
-            return;
-        };
-        let hits = search_hits(transcript, &search.query);
-        let Some(hit) = hits.get(search.current) else {
-            return;
-        };
-        // Anchor the hit near the top of the pane (one row of context
-        // above it), retaining the source text location across reflow.
+    fn jump_search_to_visible(&mut self, transcript: &Transcript, hit: &SearchHit) {
         let width = LAST_WIDTH.load(std::sync::atomic::Ordering::Relaxed).max(1);
-        let rows = display_rows(transcript, width);
-        let hit_row = rows
-            .iter()
-            .position(|row| {
-                if row.source_line != hit.line {
-                    return false;
-                }
-                let row_text: String = row
-                    .line
-                    .spans
-                    .iter()
-                    .map(|span| span.content.as_ref())
-                    .collect();
-                hit.start_byte >= row.byte_offset
-                    && hit.start_byte < row.byte_offset + row_text.len().max(1)
-            })
-            .unwrap_or(0);
-        self.set_scroll_anchor(&rows, hit_row.saturating_sub(1));
-        self.scroll_pinned = false;
+        // Keep one row of context without collecting the entire reflowed history.
+        let mut previous = None;
+        for (index, row) in wrapped_rows(transcript, width, 0..hit.line + 1).enumerate() {
+            if row.source_line == hit.line && hit.start_byte < row.end_byte() {
+                self.set_scroll_anchor(previous.as_ref().or(Some(&row)), index.saturating_sub(1));
+                self.scroll_pinned = false;
+                break;
+            }
+            previous = Some(row);
+        }
     }
 
-    fn set_scroll_anchor(&mut self, rows: &[DisplayRow], row_index: usize) {
+    fn set_scroll_anchor(&mut self, row: Option<&DisplayRow>, row_index: usize) {
         self.scroll_offset_rows = row_index;
-        self.scroll_anchor = rows.get(row_index).map(|row| ScrollAnchor {
+        self.scroll_anchor = row.map(|row| ScrollAnchor {
             block_index: row.block_index,
             source_line: row.source_line,
             byte_offset: row.byte_offset,
@@ -1703,446 +1586,10 @@ impl Drop for InlineGuard {
     }
 }
 
-struct FullscreenLayout {
-    sections: Vec<Rect>,
-    editor: EditorLayout,
-    divider_index: Option<usize>,
-    tail_index: Option<usize>,
-    input_index: usize,
-    hints_index: Option<usize>,
-    status_index: Option<usize>,
-}
-
-fn permission_lines(prompt: &str, selected: usize, width: usize) -> (bool, Vec<Line<'static>>) {
-    let width = width.max(1);
-    let option_width = PERMISSION_OPTIONS
-        .iter()
-        .enumerate()
-        .map(|(index, label)| {
-            let label = if index == selected {
-                format!(" [{label}] ")
-            } else {
-                format!("  {label}  ")
-            };
-            UnicodeWidthStr::width(label.as_str())
-        })
-        .sum::<usize>();
-    let horizontal_width = UnicodeWidthStr::width(prompt) + 2 + option_width;
-    if horizontal_width <= width {
-        let mut spans = vec![
-            Span::styled(prompt.to_owned(), theme::tool()),
-            Span::raw("  "),
-        ];
-        spans.extend(PERMISSION_OPTIONS.iter().enumerate().map(|(index, label)| {
-            let label = if index == selected {
-                format!(" [{label}] ")
-            } else {
-                format!("  {label}  ")
-            };
-            let style = if index == selected {
-                Style::default().fg(Color::Black).bg(Color::Cyan)
-            } else {
-                theme::muted()
-            };
-            Span::styled(label, style)
-        }));
-        return (false, vec![Line::from(spans)]);
-    }
-
-    let mut lines = wrap_styled(prompt, width, theme::tool());
-    for (index, label) in PERMISSION_OPTIONS.iter().enumerate() {
-        let selected = index == selected;
-        let marker = if selected { "> " } else { "  " };
-        let style = if selected {
-            Style::default().fg(Color::Black).bg(Color::Cyan)
-        } else {
-            theme::muted()
-        };
-        let option_lines = wrap_styled(label, width.saturating_sub(2).max(1), style);
-        for (row, line) in option_lines.into_iter().enumerate() {
-            let prefix = if row == 0 { marker } else { "  " };
-            let mut spans = vec![Span::styled(prefix.to_owned(), style)];
-            spans.extend(line.spans);
-            lines.push(Line::from(spans));
-        }
-    }
-    lines.extend(wrap_styled(
-        "↑↓ choose · Enter · y/a/n/v · Esc · Ctrl+C",
-        width,
-        theme::muted(),
-    ));
-    (true, lines)
-}
-
-fn fullscreen_layout(area: Rect, app: &App) -> FullscreenLayout {
-    let editor = layout_editor(&app.input, app.cursor, area.width as usize);
-    let permission = app
-        .permission_prompt
-        .as_ref()
-        .map(|prompt| permission_lines(prompt, app.permission_choice, area.width as usize));
-    let permission_vertical = permission.as_ref().is_some_and(|(vertical, _)| *vertical);
-    let permission_rows = permission
-        .as_ref()
-        .map(|(_, lines)| lines.len())
-        .unwrap_or(1);
-    let mut input_height = composer_height(area.height as usize, editor.rows.len());
-    if permission_vertical {
-        input_height = input_height.min(
-            (area.height as usize)
-                .saturating_sub(permission_rows)
-                .max(1),
-        );
-    }
-    let mut constraints = vec![Constraint::Min(1)];
-    let mut next = 1;
-    let has_permission = permission.is_some();
-    let divider_index = if !permission_vertical && area.height >= 3 {
-        let index = next;
-        constraints.push(Constraint::Length(1));
-        next += 1;
-        Some(index)
-    } else {
-        None
-    };
-    let tail_index = if has_permission || area.height >= 4 {
-        let index = next;
-        constraints.push(Constraint::Length(if permission_vertical {
-            permission_rows.min(area.height.saturating_sub(1) as usize) as u16
-        } else {
-            1
-        }));
-        next += 1;
-        Some(index)
-    } else {
-        None
-    };
-    let input_index = next;
-    constraints.push(Constraint::Length(input_height as u16));
-    next += 1;
-    let hints_index = if !permission_vertical && area.height as usize > next {
-        let index = next;
-        constraints.push(Constraint::Length(1));
-        next += 1;
-        Some(index)
-    } else {
-        None
-    };
-    let status_index = if !permission_vertical && area.height as usize > next {
-        let index = next;
-        constraints.push(Constraint::Length(1));
-        Some(index)
-    } else {
-        None
-    };
-    FullscreenLayout {
-        sections: Layout::vertical(constraints).split(area).to_vec(),
-        editor,
-        divider_index,
-        tail_index,
-        input_index,
-        hints_index,
-        status_index,
-    }
-}
-
-/// Draws the bottom viewport: streaming tail, completion hint, input row,
-/// status line.
-fn draw(terminal: &mut DefaultTerminal, app: &App, transcript: &Transcript) -> io::Result<()> {
-    let size = terminal.size().ok();
-    let area = size
-        .map(|size| Rect::new(0, 0, size.width, size.height))
-        .unwrap_or(Rect::new(0, 0, 80, 24));
-    LAST_WIDTH.store(area.width as usize, std::sync::atomic::Ordering::Relaxed);
-    LAST_PANE_ROWS.store(
-        fullscreen_layout(area, app).sections[0].height as usize,
-        std::sync::atomic::Ordering::Relaxed,
-    );
-    // Fence the frame in a synchronized-update pair (CSI ?2026): the
-    // terminal applies the whole repaint atomically, so fast frames never
-    // tear mid-draw. Terminals without support recover via the spec's
-    // timeout. Codex CLI and Claude Code fence the same way.
-    io::stdout().sync_update(|_| {
-        terminal
-            .draw(|frame| render_fullscreen(frame, app, transcript))
-            .map(|_| ())
-    })?
-}
-
-/// Fullscreen layout: scrolling history pane on top, Claude-style divider
-/// pinned above the bottom editor block, editor + hints + status at the
-/// bottom. The highlight (reverse video) is applied here, at render time.
-fn render_fullscreen(frame: &mut Frame, app: &App, transcript: &Transcript) {
-    let area = frame.area();
-    let layout = fullscreen_layout(area, app);
-    let sections = &layout.sections;
-    let editor = &layout.editor;
-    let divider_index = layout.divider_index;
-    let tail_index = layout.tail_index;
-    let input_index = layout.input_index;
-    let hints_index = layout.hints_index;
-    let status_index = layout.status_index;
-
-    // ---- history pane ----
-    let visible_rows = sections[0].height as usize;
-    // Reflow source rows for the current width. Transcript storage remains
-    // independent of terminal size.
-    let highlight = app.highlighted;
-    let rows = display_rows(transcript, sections[0].width as usize);
-    // Auto-follow the bottom unless the user scrolled away; every anchor
-    // (search jump, block navigation, click) resolves through the same
-    // first_visible_row so one coordinate system governs the pane.
-    let total = rows.len();
-    let offset = first_visible_row(app, &rows, visible_rows);
-    let shown = &rows[offset.min(total)..(offset + visible_rows).min(total)];
-    let search = app.search.as_ref();
-    let lines: Vec<Line> = shown
-        .iter()
-        .map(|display_row| {
-            let line = &display_row.line;
-            let highlighted = highlight.is_some_and(|selected| selected == display_row.block_index);
-            let hit_ranges: Vec<(usize, usize)> = search
-                .map(|search| display_hit_ranges(transcript, display_row, &search.query))
-                .unwrap_or_default();
-            if !hit_ranges.is_empty() {
-                // Rebuild spans, splitting any span text at match boundaries
-                // so the hit substring gets the highlight style.
-                let plain: String = line
-                    .spans
-                    .iter()
-                    .map(|span| span.content.to_string())
-                    .collect();
-                let mut spans: Vec<Span> = Vec::new();
-                let mut consumed = 0usize;
-                for (start, end) in &hit_ranges {
-                    if *start > consumed {
-                        push_plain_spans(&mut spans, &plain[consumed..*start], line);
-                    }
-                    push_plain_spans(&mut spans, &plain[*start..*end], line);
-                    let last = spans.last_mut().expect("pushed above");
-                    last.style = last
-                        .style
-                        .add_modifier(ratatui::style::Modifier::BOLD)
-                        .fg(Color::Black)
-                        .bg(Color::Yellow);
-                    consumed = *end;
-                }
-                push_plain_spans(&mut spans, &plain[consumed..], line);
-                let mut rebuilt = Line::from(spans);
-                rebuilt.style = line.style;
-                if highlighted {
-                    rebuilt.style = rebuilt.style.add_modifier(Modifier::REVERSED);
-                }
-                return rebuilt;
-            }
-            let mut row = paint_row(line);
-            if highlighted {
-                row.style = row.style.add_modifier(Modifier::REVERSED);
-            }
-            row
-        })
-        .collect();
-    frame.render_widget(Paragraph::new(lines), sections[0]);
-
-    // ---- divider ----
-    if let Some(divider_index) = divider_index {
-        let divider = "\u{2500}".repeat(sections[divider_index].width as usize);
-        frame.render_widget(
-            Paragraph::new(Line::styled(divider, theme::muted())),
-            sections[divider_index],
-        );
-    }
-
-    // ---- row: streaming tail / completion / permission prompt ----
-    if let Some(tail_index) = tail_index
-        && let Some(prompt) = &app.permission_prompt
-    {
-        let (_, lines) = permission_lines(
-            prompt,
-            app.permission_choice,
-            sections[tail_index].width as usize,
-        );
-        frame.render_widget(Paragraph::new(lines), sections[tail_index]);
-    } else if let Some(tail_index) = tail_index
-        && let Some(completion) = &app.completion
-    {
-        let candidates = completion_spans(completion, sections[tail_index].width as usize);
-        frame.render_widget(Paragraph::new(Line::from(candidates)), sections[tail_index]);
-    } else if let Some(tail_index) = tail_index
-        && app.busy
-        && !app.live.is_empty()
-    {
-        // Assistant text streams here; thinking streams inside the
-        // history pane below.
-        let tail = live_tail(&app.live, sections[tail_index].width as usize);
-        frame.render_widget(
-            Paragraph::new(Line::styled(tail, theme::base())),
-            sections[tail_index],
-        );
-    }
-
-    // Streaming thinking grows inside the history pane: its tail renders
-    // as the pane's bottom rows, dim, before being folded into a summary
-    // block on flush.
-    if app.busy && !app.live_reasoning.is_empty() {
-        let width = sections[0].width.max(1) as usize;
-        let pane_rows = sections[0].height as usize;
-        let tail: String = {
-            let budget = width
-                .saturating_mul(pane_rows.saturating_sub(offset))
-                .max(width);
-            app.live_reasoning
-                .chars()
-                .rev()
-                .take(budget * 2)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect()
-        };
-        let wrapped: Vec<Line> = wrap_styled(&tail, width, theme::muted())
-            .into_iter()
-            .take(pane_rows.saturating_sub(offset))
-            .collect();
-        let pane = sections[0];
-        let tail_rows = wrapped.len() as u16;
-        let tail_area = ratatui::layout::Rect {
-            x: pane.x,
-            y: pane.y + pane.height.saturating_sub(tail_rows),
-            width: pane.width,
-            height: tail_rows,
-        };
-        frame.render_widget(ratatui::widgets::Clear, tail_area);
-        frame.render_widget(Paragraph::new(wrapped), tail_area);
-    }
-
-    // ---- input row ----
-    let input_area = sections[input_index];
-    let editor_start = if input_area.height == 0 {
-        0
-    } else {
-        editor
-            .cursor_row
-            .saturating_add(1)
-            .saturating_sub(input_area.height as usize)
-    };
-    let editor_end = (editor_start + input_area.height as usize).min(editor.rows.len());
-    let editor_lines = editor.rows[editor_start..editor_end]
-        .iter()
-        .map(|row| {
-            if let Some(content) = row.strip_prefix("❯ ") {
-                Line::from(vec![
-                    Span::styled("❯ ".to_owned(), theme::user()),
-                    Span::raw(content.to_owned()),
-                ])
-            } else if let Some(content) = row.strip_prefix('❯') {
-                Line::from(vec![
-                    Span::styled("❯".to_owned(), theme::user()),
-                    Span::raw(content.to_owned()),
-                ])
-            } else {
-                let content = row
-                    .strip_prefix("  ")
-                    .or_else(|| row.strip_prefix(' '))
-                    .unwrap_or(row);
-                Line::from(vec![
-                    Span::styled(row[..row.len() - content.len()].to_owned(), theme::user()),
-                    Span::raw(content.to_owned()),
-                ])
-            }
-        })
-        .collect::<Vec<_>>();
-    frame.render_widget(Paragraph::new(editor_lines), input_area);
-    let cursor_x = (input_area.x as usize + editor.cursor_column)
-        .min(area.width.saturating_sub(1) as usize) as u16;
-    if input_area.height > 0 && app.permission_prompt.is_none() {
-        let cursor_y = input_area.y + (editor.cursor_row - editor_start) as u16;
-        frame.set_cursor_position((cursor_x, cursor_y));
-    }
-
-    // ---- hints row ----
-    if let Some(hints_index) = hints_index {
-        let width = sections[hints_index].width;
-        let hints = if app.permission_prompt.is_some() {
-            if width < 100 {
-                " ↑↓ choose · Enter confirm · Esc deny · Ctrl+C cancel"
-            } else {
-                " ↑↓ choose · Enter confirm · y once · a session · n deny · v deny session · Esc deny · Ctrl+C cancel"
-            }
-        } else if app.completion.is_some() {
-            " ↑↓ choose · Tab/Enter accept · Esc close"
-        } else if app.resume_pick {
-            " Enter a number or id prefix to resume · Esc cancel"
-        } else if app.search.is_some() {
-            " F3 next · Shift+F3 previous · Esc close"
-        } else if app.highlighted.is_some() && !app.busy {
-            " ↑↓ block · Enter/c copy · Ctrl+End latest · Esc close"
-        } else if app.busy {
-            " Esc/Ctrl+C cancel · type to queue · Ctrl+End latest"
-        } else if width < 100 {
-            if app.keyboard_enhanced {
-                " Enter send · Shift+Enter newline · ↑↓ history · Ctrl+C clear/exit · Ctrl+End latest"
-            } else {
-                " Enter send · Ctrl+J newline · ↑↓ history · Ctrl+C clear/exit · Ctrl+End latest"
-            }
-        } else if app.keyboard_enhanced {
-            " Enter send · Shift+Enter newline · ↑↓ history · Ctrl+C clear/exit · Ctrl+D delete/exit · Ctrl+A/E line · Ctrl+←/→ word · Ctrl+End latest · /help"
-        } else {
-            " Enter send · Ctrl+J newline · ↑↓ history · Ctrl+C clear/exit · Ctrl+D delete/exit · Ctrl+A/E line · Ctrl+←/→ word · Ctrl+End latest · /help"
-        };
-        frame.render_widget(
-            Paragraph::new(Line::styled(hints, theme::muted())),
-            sections[hints_index],
-        );
-    }
-
-    // ---- status row ----
-    if let Some(status_index) = status_index {
-        let new_blocks = app
-            .new_output_baseline
-            .map(|baseline| transcript.blocks.len().saturating_sub(baseline))
-            .unwrap_or(0);
-        let new_output = if !app.scroll_pinned && new_blocks > 0 {
-            format!(" · ↓ {new_blocks} new")
-        } else {
-            String::new()
-        };
-        let search_status = app
-            .search
-            .as_ref()
-            .map(|search| {
-                let hits = search_hits(transcript, &search.query);
-                if hits.is_empty() {
-                    " · no matches".to_owned()
-                } else {
-                    format!(
-                        " · {}/{}",
-                        search.current.min(hits.len().saturating_sub(1)) + 1,
-                        hits.len()
-                    )
-                }
-            })
-            .unwrap_or_default();
-        let queued_status = if app.queued.is_empty() {
-            String::new()
-        } else {
-            format!(" · {} queued", app.queued.len())
-        };
-        let verbose_status = if app.verbose { " · verbose" } else { "" };
-        let thinking_status = if app.show_thinking {
-            ""
-        } else {
-            " · thinking hidden"
-        };
-        let status = format!(
-            " {}{search_status}{queued_status}{verbose_status}{thinking_status}{new_output}",
-            app.status
-        );
-        frame.render_widget(
-            Paragraph::new(Line::styled(status, theme::muted())),
-            sections[status_index],
-        );
-    }
-}
+mod fullscreen;
+use fullscreen::draw;
+#[cfg(test)]
+use fullscreen::{fullscreen_layout, permission_lines, render_fullscreen};
 
 // ---------------------------------------------------------------------------
 // Turn execution
@@ -2219,747 +1666,28 @@ fn flush_reasoning(transcript: &mut Transcript, app: &mut App) {
     }
 }
 
-/// The write-checkpoint for a finished call, for diff rendering.
-fn checkpoint_for(
-    journal: &std::sync::Arc<std::sync::Mutex<checkpoint::WriteJournal>>,
-    call_id: &str,
-) -> Option<WriteCheckpoint> {
-    let journal = journal.lock().expect("write journal lock poisoned");
-    journal.latest_for_call(call_id)
-}
-
-async fn run_turn(
-    session: &mut InteractiveSession,
-    app: &mut App,
-    terminal: &mut DefaultTerminal,
-    transcript: &mut Transcript,
-    keys: &mut tokio::sync::mpsc::UnboundedReceiver<io::Result<InputEvent>>,
-    text: String,
-) -> Result<(), Box<dyn std::error::Error>> {
-    app.busy = true;
-    app.status = "Working".to_owned();
-    app.refresh_completion();
-    print_user(transcript, &text);
-    draw(terminal, app, transcript)?;
-
-    let (ui_tx, mut ui_rx) = tokio::sync::mpsc::unbounded_channel();
-    let tui_observer = TuiObserver::new(ui_tx);
-    interactive::set_progress(
-        session.manager.runtime_mut().model_mut(),
-        tui_observer.sink(),
-    );
-    let mut observers: Vec<Arc<dyn SessionEventObserver>> = vec![
-        Arc::clone(&session.store) as Arc<dyn SessionEventObserver>,
-        Arc::clone(&tui_observer) as Arc<dyn SessionEventObserver>,
-    ];
-    crate::evaluation::attach(&mut observers, &session.arabica_home);
-    let observer: Arc<dyn SessionEventObserver> = Arc::new(FanOutObserver::new(observers));
-    let cancellation = RunCancellation::new();
-    let (permission_tx, mut permission_rx) =
-        tokio::sync::mpsc::unbounded_channel::<PermissionRequest>();
-    let control = DispatchControl {
-        run: RunControl {
-            cancellation: Some(cancellation.clone()),
-            permissions: Some(ToolPermissionGate {
-                policy: interactive::policy(),
-                approver: Some(permission_tx),
-            }),
-        },
-        observer: Some(observer),
-    };
-    let envelope = CommandEnvelope::new(
-        CommandId::new(uuid::Uuid::now_v7().to_string()),
-        Some(session.session_id.clone()),
-        Command::MessageSend {
-            images: Vec::new(),
-            content: text,
-        },
-    );
-    // Taken before dispatch's mutable borrow of the session: the loop
-    // below reads write checkpoints while the run is in flight.
-    let write_journal = session.manager.runtime().runner().write_journal();
-    let dispatch = session.manager.dispatch(envelope, control);
-    tokio::pin!(dispatch);
-    let mut pending: Option<PermissionRequest> = None;
-    let mut tick = tokio::time::interval(Duration::from_millis(40));
-    let result = loop {
-        tokio::select! {
-            result = &mut dispatch => break result,
-            Some(update) = ui_rx.recv() => {
-                match update {
-                    UiEvent::Text(text) => {
-                        flush_reasoning(transcript, app);
-                        app.live.push_str(&text);
-                        // Completed lines go straight to the scrollback,
-                        // except while a code fence is open: those lines
-                        // hold back until the fence closes, so a half-
-                        // streamed block never renders as broken text.
-                        loop {
-                            let end = committable_prefix(&app.live);
-                            let Some(newline) = app.live[..end].find('\n') else {
-                                break;
-                            };
-                            let line: String = app.live.drain(..newline + 1).collect();
-                            print_text(transcript, line.trim_end_matches('\n'));
-                        }
-                    }
-                    UiEvent::Reasoning(text) => {
-                        if app.show_thinking {
-                            flush_live(transcript, app);
-                            app.live_reasoning.push_str(&text);
-                        }
-                    }
-                    UiEvent::ToolStart { name, summary } => {
-                        flush_reasoning(transcript, app);
-                        flush_live(transcript, app);
-                        let line = if summary.is_empty() {
-                            format!("⏺ {name}")
-                        } else {
-                            format!("⏺ {name} · {summary}")
-                        };
-                        print_tool(transcript, &line);
-                        app.running_tool = Some(transcript.blocks.len() - 1);
-                    }
-                    UiEvent::ToolDone {
-                        call_id,
-                        name,
-                        is_error,
-                        result,
-                    } => {
-                        flush_reasoning(transcript, app);
-                        flush_live(transcript, app);
-                        // Flip the running ⏺ line in place to ✓/✗ when it
-                        // is still a single recorded row; otherwise print
-                        // the status as its own row.
-                        let status_line = if is_error {
-                            Line::styled(format!("✗ {name}"), theme::removed())
-                        } else {
-                            Line::styled(format!("✓ {name}"), theme::tool_ok())
-                        };
-                        let mut printed_status = false;
-                        if let Some(block) = app.running_tool.take()
-                            && flip_tool_line(transcript, block, status_line.clone())
-                        {
-                            printed_status = true;
-                        }
-                        if is_error {
-                            if !printed_status {
-                                transcript.push_block(vec![status_line]);
-                            }
-                        } else if let Some(checkpoint) = checkpoint_for(&write_journal, &call_id) {
-                            let max_lines = if app.verbose {
-                                usize::MAX
-                            } else {
-                                DIFF_FOLD_LINES
-                            };
-                            for movement in &checkpoint.movements {
-                                transcript
-                                    .push_block(movement_diff_lines(movement, max_lines));
-                            }
-                        } else if !printed_status {
-                            // No file movement to show: a quiet result line
-                            // confirms the call landed.
-                            print_artifact(transcript, &format!("  ✓ {name}"));
-                        }
-                        // Result preview under the status line, unless the
-                        // result is trivial or a diff already told the story.
-                        let already_shown = checkpoint_for(&write_journal, &call_id).is_some();
-                        let preview = result.trim();
-                        if !preview.is_empty()
-                            && !already_shown
-                            && preview != "ok"
-                            && !preview.starts_with("wrote ")
-                        {
-                            let max_chars = if app.verbose {
-                                8_000
-                            } else {
-                                400
-                            };
-                            let mut excerpt: String = preview.chars().take(max_chars).collect();
-                            if preview.chars().count() > max_chars {
-                                let total_lines = preview.lines().count();
-                                excerpt.push_str(&format!(
-                                    "\n  … truncated, {total_lines} lines total (Ctrl+O verbose)"
-                                ));
-                            }
-                            print_block(
-                                transcript,
-                                &format!("  {excerpt}"),
-                                theme::muted(),
-                            );
-                        }
-                    }
-                }
-                draw(terminal, app, transcript)?;
-            }
-            Some(request) = permission_rx.recv(), if pending.is_none() => {
-                flush_reasoning(transcript, app);
-                flush_live(transcript, app);
-                let details = permission_details(&request.call.name, &request.call.arguments);
-                if app.running_tool.is_none() {
-                    // The observer's ⏺ line already announced this call;
-                    // only print one when there is none to flip later.
-                    print_tool(transcript, &format!("⏺ {} · {}", request.call.name, tool_summary(&request.call.name, &request.call.arguments)));
-                    app.running_tool = Some(transcript.blocks.len() - 1);
-                }
-                if !details.is_empty() {
-                    print_dim(transcript, &details);
-                }
-                app.status = "Waiting for permission".to_owned();
-                app.permission_choice = 0;
-                app.permission_prompt = Some(format!("Permission for {}", request.call.name));
-                app.permission_shown_at = Some(std::time::Instant::now());
-                pending = Some(request);
-                draw(terminal, app, transcript)?;
-            }
-            Some(key) = keys.recv() => {
-                let key = key?;
-                if pending.is_some() {
-                    if let InputEvent::Key(key) = key && key.kind == KeyEventKind::Press {
-                        let armed = app
-                            .permission_shown_at
-                            .is_none_or(|shown| shown.elapsed() >= PERMISSION_ARM_DELAY);
-                        let decision = match key.code {
-                            KeyCode::PageUp | KeyCode::PageDown => {
-                                let pane_rows = LAST_PANE_ROWS
-                                    .load(std::sync::atomic::Ordering::Relaxed)
-                                    .max(1);
-                                let page_delta = (pane_rows as isize - 1).max(1);
-                                let delta = if key.code == KeyCode::PageUp {
-                                    -page_delta
-                                } else {
-                                    page_delta
-                                };
-                                scroll_by(app, transcript, pane_rows, delta);
-                                None
-                            }
-                            KeyCode::End if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                                app.scroll_pinned = true;
-                                app.scroll_anchor = None;
-                                app.new_output_baseline = None;
-                                None
-                            }
-                            KeyCode::Up => {
-                                app.permission_choice =
-                                    (app.permission_choice + PERMISSION_OPTIONS.len() - 1)
-                                        % PERMISSION_OPTIONS.len();
-                                None
-                            }
-                            KeyCode::Down => {
-                                app.permission_choice =
-                                    (app.permission_choice + 1) % PERMISSION_OPTIONS.len();
-                                None
-                            }
-                            KeyCode::Enter if !armed => None,
-                            KeyCode::Enter => Some(match app.permission_choice {
-                                1 => PermissionDecision::allow_for_session(),
-                                2 => PermissionDecision::deny_once(),
-                                3 => PermissionDecision {
-                                    outcome: ToolPermissionOutcome::Denied,
-                                    scope: ToolPermissionScope::Session,
-                                    source: ToolPermissionSource::User,
-                                },
-                                _ => PermissionDecision::allow_once(),
-                            }),
-                            // Esc only denies, so it stays live while unarmed.
-                            KeyCode::Esc => permission_decision(key),
-                            _ if !armed => None,
-                            _ => permission_decision(key),
-                        };
-                        if let Some(decision) = decision {
-                            let _ = pending.take().expect("permission pending").reply.send(decision);
-                            app.permission_prompt = None;
-                            app.permission_shown_at = None;
-                            app.permission_choice = 0;
-                            app.status = "Working".to_owned();
-                        } else if key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL {
-                            let _ = pending.take().expect("permission pending").reply.send(PermissionDecision::deny_once());
-                            app.permission_prompt = None;
-                            app.permission_shown_at = None;
-                            app.permission_choice = 0;
-                            cancellation.cancel();
-                            app.status = "Cancelling".to_owned();
-                        }
-                    } else if let InputEvent::Mouse(mouse) = key {
-                        use crossterm::event::MouseEventKind;
-                        if matches!(mouse.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) {
-                            let pane_rows = LAST_PANE_ROWS
-                                .load(std::sync::atomic::Ordering::Relaxed)
-                                .max(1);
-                            let delta = if mouse.kind == MouseEventKind::ScrollUp { -3 } else { 3 };
-                            scroll_by(app, transcript, pane_rows, delta);
-                        }
-                    }
-                } else if let InputEvent::Key(key) = key {
-                    if key.kind == KeyEventKind::Press
-                        && app.search.is_some()
-                        && key.code == KeyCode::F(3)
-                    {
-                        app.step_search(transcript, !key.modifiers.contains(KeyModifiers::SHIFT));
-                    } else if key.kind == KeyEventKind::Press
-                        && key.code == KeyCode::End
-                        && key.modifiers.contains(KeyModifiers::CONTROL)
-                    {
-                        app.scroll_pinned = true;
-                        app.scroll_anchor = None;
-                        app.new_output_baseline = None;
-                        app.highlighted = None;
-                    } else if key.kind == KeyEventKind::Press && key.code == KeyCode::Esc {
-                        if !dismiss_temporary_state(app) {
-                            cancellation.cancel();
-                            app.status = "Cancelling".to_owned();
-                        }
-                    } else if key.kind == KeyEventKind::Press
-                        && key.code == KeyCode::Char('c')
-                        && key.modifiers == KeyModifiers::CONTROL
-                    {
-                        cancellation.cancel();
-                        app.status = "Cancelling".to_owned();
-                    } else if key.kind == KeyEventKind::Press && app.completion.is_none()
-                        && (matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
-                            || (matches!(key.code, KeyCode::Up | KeyCode::Down)
-                                && !editor_has_multiple_visual_rows(
-                                    &app.input,
-                                    app.cursor,
-                                    LAST_WIDTH
-                                        .load(std::sync::atomic::Ordering::Relaxed)
-                                        .max(1),
-                                )))
-                    {
-                        // While a run is in flight the editor has nothing to
-                        // do with these keys: they scroll the history pane
-                        // and navigate blocks, exactly as when idle.
-                        match key.code {
-                            KeyCode::Up => navigate_blocks(transcript, app, true),
-                            KeyCode::Down => navigate_blocks(transcript, app, false),
-                            KeyCode::PageUp | KeyCode::PageDown => {
-                                let pane_rows = LAST_PANE_ROWS
-                                    .load(std::sync::atomic::Ordering::Relaxed)
-                                    .max(1);
-                                let page_delta = (pane_rows as isize - 1).max(1);
-                                let delta = if key.code == KeyCode::PageUp {
-                                    -page_delta
-                                } else {
-                                    page_delta
-                                };
-                                scroll_by(app, transcript, pane_rows, delta);
-                            }
-                            _ => {}
-                        }
-                    } else {
-                        match handle_editor(app, InputEvent::Key(key)) {
-                            EditorAction::Submit(text) => {
-                                app.queued.push_back(text);
-                                app.scroll_pinned = true;
-                                app.scroll_anchor = None;
-                                app.new_output_baseline = None;
-                                app.highlighted = None;
-                            }
-                            EditorAction::None => {}
-                            EditorAction::Exit => {}
-                        }
-                    }
-                } else if let InputEvent::Mouse(mouse) = key {
-                    // The wheel works mid-run too: reading back while the
-                    // model streams is the main use of manual scrolling.
-                    use crossterm::event::MouseEventKind;
-                    if let MouseEventKind::ScrollUp | MouseEventKind::ScrollDown = mouse.kind {
-                        let pane_rows = LAST_PANE_ROWS
-                            .load(std::sync::atomic::Ordering::Relaxed)
-                            .max(1);
-                        let delta = if mouse.kind == MouseEventKind::ScrollUp { -3 } else { 3 };
-                        scroll_by(app, transcript, pane_rows, delta);
-                    }
-                }
-                draw(terminal, app, transcript)?;
-            }
-            _ = tick.tick() => draw(terminal, app, transcript)?,
-        }
-    };
-    while let Ok(update) = ui_rx.try_recv() {
-        if let UiEvent::Text(text) = update {
-            app.live.push_str(&text);
-        } else if app.show_thinking
-            && let UiEvent::Reasoning(text) = update
-        {
-            app.live_reasoning.push_str(&text);
-        }
-    }
-    flush_reasoning(transcript, app);
-    flush_live(transcript, app);
-    app.busy = false;
-    app.permission_cleanup();
-    match result {
-        Ok(events) => {
-            app.status = "Ready".to_owned();
-            for event in events {
-                match event.event {
-                    Event::RunFailed { message } => {
-                        app.status = "Failed".to_owned();
-                        print_error(transcript, &format!("✗ {message}"));
-                    }
-                    Event::RunCancelled => {
-                        app.status = "Cancelled".to_owned();
-                        print_dim(transcript, "run cancelled");
-                    }
-                    _ => {}
-                }
-            }
-        }
-        Err(error) => {
-            app.status = "Failed".to_owned();
-            print_error(transcript, &error.to_string());
-        }
-    }
-    draw(terminal, app, transcript)?;
-    Ok(())
-}
+mod turn;
+use turn::run_turn;
 
 impl App {
-    fn permission_cleanup(&mut self) {
-        // Reserved for future pending-permission UI state.
+    fn restore_queued_drafts(&mut self) {
+        let count = self.queued.len();
+        if count == 0 {
+            return;
+        }
+        if !self.input.is_empty() {
+            self.queued.push_back(std::mem::take(&mut self.input));
+        }
+        self.input = self.queued.drain(..).collect::<Vec<_>>().join("\n\n");
+        self.cursor = self.input.len();
+        self.vertical_column = None;
+        self.refresh_completion();
+        self.status.push_str(&format!(" · {count} queued → draft"));
     }
 }
 
-fn handle_editor(app: &mut App, event: InputEvent) -> EditorAction {
-    if let InputEvent::Key(key) = &event {
-        if !matches!(key.code, KeyCode::Up | KeyCode::Down) {
-            app.vertical_column = None;
-        }
-    } else {
-        app.vertical_column = None;
-    }
-    match event {
-        InputEvent::Paste(text) => {
-            app.insert(&text);
-            EditorAction::None
-        }
-        InputEvent::Key(key) if key.kind == KeyEventKind::Press => match key {
-            // View toggles work both idle and mid-run; they apply to output
-            // printed after the toggle.
-            KeyEvent {
-                code: KeyCode::Char('o'),
-                modifiers: KeyModifiers::CONTROL,
-                ..
-            } => {
-                app.verbose = !app.verbose;
-                EditorAction::None
-            }
-            KeyEvent {
-                code: KeyCode::Char('t'),
-                modifiers: KeyModifiers::CONTROL,
-                ..
-            } => {
-                app.show_thinking = !app.show_thinking;
-                if !app.show_thinking {
-                    app.live_reasoning.clear();
-                }
-                EditorAction::None
-            }
-            KeyEvent {
-                code: KeyCode::Char('c'),
-                modifiers,
-                ..
-            } if modifiers.contains(KeyModifiers::CONTROL) => {
-                if app.input.is_empty() {
-                    return EditorAction::Exit;
-                }
-                app.input.clear();
-                app.cursor = 0;
-                app.refresh_completion();
-                EditorAction::None
-            }
-            KeyEvent {
-                code: KeyCode::Char('d'),
-                modifiers,
-                ..
-            } if modifiers.contains(KeyModifiers::CONTROL) => {
-                if app.input.is_empty() {
-                    return EditorAction::Exit;
-                }
-                app.delete();
-                EditorAction::None
-            }
-            KeyEvent {
-                code: KeyCode::Char('a'),
-                modifiers,
-                ..
-            } if modifiers.contains(KeyModifiers::CONTROL) => {
-                app.cursor = app.input[..app.cursor.min(app.input.len())]
-                    .rfind('\n')
-                    .map_or(0, |index| index + 1);
-                app.refresh_completion();
-                EditorAction::None
-            }
-            KeyEvent {
-                code: KeyCode::Char('e'),
-                modifiers,
-                ..
-            } if modifiers.contains(KeyModifiers::CONTROL) => {
-                let cursor = app.cursor.min(app.input.len());
-                app.cursor = cursor
-                    + app.input[cursor..]
-                        .find('\n')
-                        .unwrap_or(app.input.len() - cursor);
-                app.refresh_completion();
-                EditorAction::None
-            }
-            KeyEvent {
-                code: KeyCode::Char('u'),
-                modifiers,
-                ..
-            } if modifiers.contains(KeyModifiers::CONTROL) => {
-                let cursor = app.cursor.min(app.input.len());
-                let start = app.input[..cursor].rfind('\n').map_or(0, |index| index + 1);
-                app.input.replace_range(start..cursor, "");
-                app.cursor = start;
-                app.refresh_completion();
-                EditorAction::None
-            }
-            KeyEvent {
-                code: KeyCode::Char('k'),
-                modifiers,
-                ..
-            } if modifiers.contains(KeyModifiers::CONTROL) => {
-                let cursor = app.cursor.min(app.input.len());
-                let end = cursor
-                    + app.input[cursor..]
-                        .find('\n')
-                        .unwrap_or(app.input.len() - cursor);
-                app.input.replace_range(cursor..end, "");
-                app.refresh_completion();
-                EditorAction::None
-            }
-            KeyEvent {
-                code: KeyCode::Char('w'),
-                modifiers,
-                ..
-            } if modifiers.contains(KeyModifiers::CONTROL) => {
-                let cursor = app.cursor.min(app.input.len());
-                let before = &app.input[..cursor];
-                let trimmed = before.trim_end();
-                let start = trimmed
-                    .rfind(char::is_whitespace)
-                    .map_or(0, |index| index + 1);
-                app.input.replace_range(start..cursor, "");
-                app.cursor = start;
-                app.refresh_completion();
-                EditorAction::None
-            }
-            KeyEvent {
-                code: KeyCode::Left,
-                modifiers,
-                ..
-            } if modifiers.contains(KeyModifiers::CONTROL) => {
-                let cursor = app.cursor.min(app.input.len());
-                let before = app.input[..cursor].trim_end();
-                app.cursor = before
-                    .rfind(char::is_whitespace)
-                    .map_or(0, |index| index + 1);
-                app.refresh_completion();
-                EditorAction::None
-            }
-            KeyEvent {
-                code: KeyCode::Right,
-                modifiers,
-                ..
-            } if modifiers.contains(KeyModifiers::CONTROL) => {
-                let cursor = app.cursor.min(app.input.len());
-                let after = &app.input[cursor..];
-                let leading = after.len() - after.trim_start().len();
-                let rest = &after[leading..];
-                let word = rest.find(char::is_whitespace).unwrap_or(rest.len());
-                app.cursor = cursor + leading + word;
-                app.refresh_completion();
-                EditorAction::None
-            }
-            KeyEvent {
-                code: KeyCode::Up, ..
-            } if app.completion.is_some() => {
-                if let Some(completion) = app.completion.as_mut() {
-                    completion.selected = completion.selected.saturating_sub(1);
-                }
-                EditorAction::None
-            }
-            KeyEvent {
-                code: KeyCode::Down,
-                ..
-            } if app.completion.is_some() => {
-                if let Some(completion) = app.completion.as_mut() {
-                    completion.selected =
-                        (completion.selected + 1).min(completion.candidates.len() - 1);
-                }
-                EditorAction::None
-            }
-            KeyEvent {
-                code: KeyCode::Up, ..
-            } if editor_has_multiple_visual_rows(
-                &app.input,
-                app.cursor,
-                LAST_WIDTH.load(std::sync::atomic::Ordering::Relaxed).max(1),
-            ) =>
-            {
-                app.move_vertical(true);
-                EditorAction::None
-            }
-            KeyEvent {
-                code: KeyCode::Down,
-                ..
-            } if editor_has_multiple_visual_rows(
-                &app.input,
-                app.cursor,
-                LAST_WIDTH.load(std::sync::atomic::Ordering::Relaxed).max(1),
-            ) =>
-            {
-                app.move_vertical(false);
-                EditorAction::None
-            }
-            KeyEvent {
-                code: code @ (KeyCode::Enter | KeyCode::Tab),
-                modifiers,
-                ..
-            } if app.completion.as_ref().is_some_and(|completion| {
-                code == KeyCode::Tab || !completion.token_is_complete(&app.input)
-            }) && !modifiers.contains(KeyModifiers::SHIFT)
-                && !modifiers.contains(KeyModifiers::CONTROL) =>
-            {
-                app.apply_completion();
-                EditorAction::None
-            }
-            KeyEvent {
-                code: KeyCode::Enter,
-                modifiers,
-                ..
-            } if modifiers.contains(KeyModifiers::SHIFT)
-                || modifiers.contains(KeyModifiers::ALT) =>
-            {
-                app.insert("\n");
-                EditorAction::None
-            }
-            // Ctrl+J is a line feed in every terminal, so it is the newline
-            // key that works without keyboard-protocol support.
-            KeyEvent {
-                code: KeyCode::Char('j'),
-                modifiers: KeyModifiers::CONTROL,
-                ..
-            } => {
-                app.insert("\n");
-                EditorAction::None
-            }
-            KeyEvent {
-                code: KeyCode::Enter,
-                ..
-            } => {
-                let text = app.take_input();
-                app.completion = None;
-                EditorAction::Submit(text)
-            }
-            KeyEvent {
-                code: KeyCode::Backspace,
-                modifiers,
-                ..
-            } if modifiers.contains(KeyModifiers::CONTROL) => {
-                let cursor = app.cursor.min(app.input.len());
-                let before = &app.input[..cursor];
-                let trimmed = before.trim_end();
-                let start = trimmed
-                    .rfind(char::is_whitespace)
-                    .map_or(0, |index| index + 1);
-                app.input.replace_range(start..cursor, "");
-                app.cursor = start;
-                app.refresh_completion();
-                EditorAction::None
-            }
-            KeyEvent {
-                code: KeyCode::Backspace,
-                ..
-            } => {
-                app.backspace();
-                EditorAction::None
-            }
-            KeyEvent {
-                code: KeyCode::Delete,
-                ..
-            } => {
-                app.delete();
-                EditorAction::None
-            }
-            KeyEvent {
-                code: KeyCode::Left,
-                ..
-            } => {
-                if app.cursor > 0 {
-                    let cursor = app.cursor.min(app.input.len());
-                    app.cursor -= app.input[..cursor]
-                        .grapheme_indices(true)
-                        .next_back()
-                        .map_or(0, |(start, _)| cursor - start);
-                }
-                app.refresh_completion();
-                EditorAction::None
-            }
-            KeyEvent {
-                code: KeyCode::Right,
-                ..
-            } => {
-                if app.cursor < app.input.len() {
-                    app.cursor += app.input[app.cursor..]
-                        .graphemes(true)
-                        .next()
-                        .unwrap()
-                        .len();
-                }
-                app.refresh_completion();
-                EditorAction::None
-            }
-            KeyEvent {
-                code: KeyCode::Home,
-                ..
-            } => {
-                app.cursor = app.input[..app.cursor].rfind('\n').map_or(0, |i| i + 1);
-                app.refresh_completion();
-                EditorAction::None
-            }
-            KeyEvent {
-                code: KeyCode::End, ..
-            } => {
-                app.cursor += app.input[app.cursor..]
-                    .find('\n')
-                    .unwrap_or(app.input.len() - app.cursor);
-                app.refresh_completion();
-                EditorAction::None
-            }
-            KeyEvent {
-                code: KeyCode::Esc, ..
-            } => EditorAction::None,
-            KeyEvent {
-                code: KeyCode::Char(ch),
-                modifiers,
-                ..
-            } if !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
-                app.insert(&ch.to_string());
-                EditorAction::None
-            }
-            _ => EditorAction::None,
-        },
-        _ => EditorAction::None,
-    }
-}
-
-fn dismiss_temporary_state(app: &mut App) -> bool {
-    if app.completion.take().is_some() {
-        return true;
-    }
-    if app.resume_pick {
-        app.resume_pick = false;
-        app.pick_entries = None;
-        return true;
-    }
-    if app.search.take().is_some() {
-        return true;
-    }
-    app.highlighted.take().is_some()
-}
+mod editor;
+use editor::{dismiss_temporary_state, handle_editor};
 
 // ---------------------------------------------------------------------------
 // Slash commands (results are printed into the scrollback)
@@ -2977,7 +1705,7 @@ fn command(
     }
     match text {
         _ if is_find_command(text) => {
-            let query = text.trim_start_matches("/find").trim().to_owned();
+            let query = text.trim_start_matches("/find").trim();
             if query.is_empty() {
                 print_dim(
                     transcript,
@@ -2985,15 +1713,6 @@ fn command(
                 );
             } else {
                 app.start_search(transcript, query);
-                let hits = app
-                    .search
-                    .as_ref()
-                    .map(|search| search_hits(transcript, &search.query).len())
-                    .unwrap_or(0);
-                print_dim(
-                    transcript,
-                    &format!("search: {hits} matches (F3/Shift+F3 jump, Esc exits)"),
-                );
             }
         }
         "/help" => {
@@ -3335,7 +2054,6 @@ async fn run_inner_with_model_configs(
     )
     .await?;
     let mut app = App::new(&session);
-    app.status = format!("session {}", session.session_id);
 
     enable_raw_mode()?;
     // Without the kitty keyboard protocol most terminals send Shift+Enter
@@ -3509,19 +2227,10 @@ async fn run_inner_with_model_configs(
                     || (key.code == KeyCode::Char('c') && key.modifiers.is_empty()))
             {
                 let block = app.highlighted.expect("checked above");
-                let copied = match copy_block_to_clipboard(&transcript, block) {
-                    Ok(copied) => copied,
-                    Err(error) => {
-                        print_error(&mut transcript, &error.to_string());
-                        0
-                    }
+                app.status = match copy_block_to_clipboard(&transcript, block) {
+                    Ok(()) => "Copied".to_owned(),
+                    Err(_) => "Clipboard copy unconfirmed".to_owned(),
                 };
-                if copied > 0 {
-                    print_dim(
-                        &mut transcript,
-                        &format!("  \u{29c9} copied {copied} lines"),
-                    );
-                }
                 draw(&mut terminal, &app, &transcript)?;
                 continue;
             }
@@ -3724,7 +2433,7 @@ mod tests {
         let mut transcript = Transcript::default();
         transcript.push_block(vec![Line::raw("alpha bravo")]);
         transcript.push_block(vec![Line::raw("bravo alpha"), Line::raw("none here")]);
-        let hits = search_hits(&transcript, "alpha");
+        let hits: Vec<_> = search_hits(&transcript, "alpha").collect();
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].line, 0);
         assert_eq!(hits[1].line, 1);
@@ -3875,6 +2584,34 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_queue_preserves_order_and_the_unfinished_draft() {
+        let mut app = App::default();
+        app.queued.extend(["first".into(), "第二".into()]);
+        app.insert("unfinished");
+        app.restore_queued_drafts();
+        assert!(app.queued.is_empty());
+        assert_eq!(app.input, "first\n\n第二\n\nunfinished");
+        assert_eq!(app.cursor, app.input.len());
+    }
+
+    #[test]
+    fn word_shortcuts_keep_the_cursor_on_utf8_boundaries() {
+        for code in [KeyCode::Left, KeyCode::Backspace, KeyCode::Char('w')] {
+            let mut app = App::default();
+            app.insert("one\u{3000}two");
+            handle_editor(
+                &mut app,
+                InputEvent::Key(KeyEvent::new(code, KeyModifiers::CONTROL)),
+            );
+            assert_eq!(app.cursor, "one\u{3000}".len());
+            assert_eq!(
+                &app.input[app.cursor..],
+                if code == KeyCode::Left { "two" } else { "" }
+            );
+        }
+    }
+
+    #[test]
     fn editor_supports_terminal_shortcuts() {
         let key = |ch| InputEvent::Key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL));
         let mut app = App::default();
@@ -3956,6 +2693,8 @@ mod tests {
         let models = vec!["m1".to_owned(), "m2".to_owned()];
         let slash = completion_for("/con", 4, &files, &models, &[], THINKING_LEVELS).unwrap();
         assert_eq!(slash.candidates, vec!["/context"]);
+        let find = completion_for("/fi", 3, &files, &models, &[], THINKING_LEVELS).unwrap();
+        assert_eq!(find.candidates, vec!["/find"]);
         let none = completion_for("/help", 5, &files, &models, &[], THINKING_LEVELS);
         assert!(none.is_none());
         let file = completion_for("@ma", 3, &files, &models, &[], THINKING_LEVELS).unwrap();
@@ -4001,7 +2740,6 @@ mod tests {
             search: Some(Search {
                 query: "match".to_owned(),
                 current: 0,
-                pinned: false,
             }),
             ..Default::default()
         };
@@ -4044,7 +2782,6 @@ mod tests {
             search: Some(Search {
                 query: "match".to_owned(),
                 current: 0,
-                pinned: false,
             }),
             highlighted: Some(2),
             ..Default::default()
@@ -4218,22 +2955,35 @@ mod tests {
 
     #[test]
     fn fullscreen_render_handles_tiny_and_normal_terminal_sizes() {
-        let mut transcript = Transcript::default();
+        let mut transcript = scrolled_transcript(100);
         print_text(
             &mut transcript,
             "a long history line that must reflow as the terminal changes width",
         );
-        let app = App {
+        let mut app = App {
             input: "a long draft that wraps over several lines\nwith another line".to_owned(),
             cursor: 5,
             ..Default::default()
         };
-        for (width, height) in [(1, 1), (8, 2), (12, 4), (80, 24)] {
+        for (width, height) in [(1, 1), (8, 2), (12, 4), (20, 12), (80, 24)] {
             let backend = ratatui::backend::TestBackend::new(width, height);
             let mut terminal = Terminal::new(backend).unwrap();
-            terminal
-                .draw(|frame| render_fullscreen(frame, &app, &transcript))
-                .unwrap();
+            let rows = display_rows(&transcript, width as usize);
+            for top in [0, rows.len() / 2, rows.len() - 1, usize::MAX] {
+                app.scroll_pinned = top == usize::MAX;
+                app.set_scroll_anchor(rows.get(top), top);
+                terminal
+                    .draw(|frame| render_fullscreen(frame, &app, &transcript))
+                    .unwrap();
+                let actual = terminal.backend().buffer().clone();
+                // With no anchor the renderer uses the full transcript and absolute offset.
+                app.scroll_pinned = false;
+                app.scroll_anchor = None;
+                terminal
+                    .draw(|frame| render_fullscreen(frame, &app, &transcript))
+                    .unwrap();
+                assert_eq!(terminal.backend().buffer(), &actual);
+            }
         }
     }
 
@@ -4272,7 +3022,7 @@ mod tests {
         assert_eq!(narrow.len(), 3);
         assert_eq!(wide.len(), 2);
         let mut app = App::default();
-        app.set_scroll_anchor(&narrow, 2);
+        app.set_scroll_anchor(narrow.get(2), 2);
         app.scroll_pinned = false;
         let visible = first_visible_row(&app, &wide, 1);
         assert_eq!(wide[visible].byte_offset, 20);
@@ -4281,16 +3031,22 @@ mod tests {
     #[test]
     fn search_highlight_continues_across_reflowed_rows() {
         let mut transcript = Transcript::default();
-        transcript.push_block(vec![Line::raw("abcdefgh")]);
-        let rows = display_rows(&transcript, 5);
-        assert_eq!(
-            display_hit_ranges(&transcript, &rows[0], "def"),
-            vec![(3, 5)]
-        );
-        assert_eq!(
-            display_hit_ranges(&transcript, &rows[1], "def"),
-            vec![(0, 1)]
-        );
+        let source = Line::from(vec![Span::raw("abcd"), Span::styled("éfgh", theme::user())]);
+        transcript.push_block(vec![source.clone()]);
+        let mut rows = display_rows(&transcript, 5);
+        highlight_matches(&mut rows[1], &source, "abc");
+        assert_eq!(rows[1].line.spans[0].style, theme::user());
+        for row in &mut rows {
+            highlight_matches(row, &source, "déf");
+        }
+        let spans = &rows[0].line.spans;
+        assert_eq!(spans[0].content, "abc");
+        assert_eq!(spans[1].content, "dé");
+        assert_eq!(spans[1].style.bg, Some(Color::Yellow));
+        let spans = &rows[1].line.spans;
+        assert_eq!(spans[0].content, "f");
+        assert_eq!(spans[0].style.bg, Some(Color::Yellow));
+        assert_eq!(spans[1].style, theme::user());
     }
 
     #[test]
@@ -4303,15 +3059,15 @@ mod tests {
     }
 
     #[test]
-    fn paint_row_keeps_the_line_style_and_highlight_extends_it() {
+    fn wrapping_keeps_the_line_style_and_highlight_extends_it() {
         // Transcript rows carry their theme color as a line style (that is
         // what Line::styled/wrap_styled produce); the renderer must keep it
         // when rebuilding rows for Paragraph, which reads only spans.
         let source = Line::styled("plan.".to_owned(), theme::tool());
-        let row = paint_row(&source);
+        let row = wrap_line_for_display(&source, 20, 0, 0).remove(0).line;
         assert_eq!(row.style.fg, Some(Color::Yellow));
 
-        let mut highlighted = paint_row(&source);
+        let mut highlighted = row;
         highlighted.style = highlighted.style.add_modifier(Modifier::REVERSED);
         assert_eq!(
             highlighted.style.add_modifier,
@@ -4390,26 +3146,31 @@ mod tests {
         transcript.push_block(vec![Line::raw("needle beta")]);
         let mut app = App::default();
         let rows = display_rows(&transcript, 80);
-        app.start_search(&transcript, "needle".to_owned());
+        app.start_search(&transcript, "NEEDLE");
         // First hit is "needle alpha" (line 100); anchored one row above.
+        assert_eq!(app.scroll_offset_rows, 99);
+
+        app.step_search(&transcript, false);
+        assert_eq!(app.scroll_offset_rows, 101);
+        app.step_search(&transcript, true);
         assert_eq!(app.scroll_offset_rows, 99);
 
         // n steps to "needle beta" (line 102) and re-anchors there.
         app.step_search(&transcript, true);
         assert_eq!(app.scroll_offset_rows, 101);
-        assert!(app.search.as_ref().is_some_and(|search| search.pinned));
+        assert!(app.scroll_anchor.is_some());
 
         // Wheel scroll releases the anchor; the view moves with the wheel
         // (the anchor was clamped to the last screenful at 103-10=93).
         scroll_by(&mut app, &transcript, 10, -3);
-        assert!(app.search.as_ref().is_some_and(|search| !search.pinned));
+        assert_eq!(app.scroll_anchor.unwrap().source_line, 90);
         assert_eq!(first_visible_row(&app, &rows, 10), 90);
 
         // n re-engages the anchor, wrapping from the last hit back to the
         // first ("needle alpha", anchored one row above it).
         app.step_search(&transcript, true);
         assert_eq!(app.scroll_offset_rows, 99);
-        assert!(app.search.as_ref().is_some_and(|search| search.pinned));
+        assert!(app.scroll_anchor.is_some());
     }
 
     #[test]

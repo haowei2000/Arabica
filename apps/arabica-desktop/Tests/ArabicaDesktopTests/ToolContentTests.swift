@@ -29,6 +29,10 @@ final class ToolContentTests: XCTestCase {
 
         let feed = items.groupedForFeed
         XCTAssertEqual(feed.count, 5)
+        XCTAssertEqual(items.feed(matching: "").map(\.id), feed.map(\.id))
+        XCTAssertEqual(items.feed(matching: "HELLO").map(\.id), [items[0].id])
+        XCTAssertEqual(items.feed(matching: "result").map(\.id), [items[4].id])
+        XCTAssertTrue(items.feed(matching: "Grep").isEmpty)
 
         if case .user(let item) = feed[0] {
             XCTAssertEqual(item.text, "Hello")

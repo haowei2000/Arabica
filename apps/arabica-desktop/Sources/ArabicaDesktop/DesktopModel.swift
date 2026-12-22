@@ -2,71 +2,6 @@ import AppKit
 import Combine
 import Foundation
 
-struct ChatItem: Identifiable {
-    enum Kind { case user, assistant, thought, tool }
-    let id = UUID()
-    let kind: Kind
-    var text: String
-    var status: String?
-    var toolID: String?
-    var toolKind: String?
-    var detail: String?
-    var path: String?
-}
-
-struct DesktopSession: Identifiable, Hashable {
-    let id: String
-    let cwd: String
-    var title: String
-    var updatedAt: String?
-}
-
-struct ProjectGroup: Identifiable {
-    var id: String { path }
-    let name: String
-    let path: String
-    var sessions: [DesktopSession]
-}
-
-struct PermissionPrompt: Identifiable {
-    let id: ACPRequestID
-    let title: String
-    let detail: String
-    let options: [(id: String, name: String, kind: String?)]
-    let method: String
-    let params: [String: Any]
-    var workspace: URL? = nil
-
-    /// ACP permission option kinds, read from `kind` and falling back to the
-    /// option ID for agents that omit it.
-    static func optionKind(_ option: (id: String, name: String, kind: String?)) -> String {
-        option.kind ?? option.id
-    }
-
-    /// Dialog order: rejections on the left, Allow once last so it sits in
-    /// the macOS default-button position.
-    var orderedOptions: [(id: String, name: String, kind: String?)] {
-        let rank = ["reject_always": 0, "reject_once": 1, "allow_always": 2, "allow_once": 3]
-        return options.enumerated()
-            .sorted {
-                let left = rank[Self.optionKind($0.element)] ?? 2
-                let right = rank[Self.optionKind($1.element)] ?? 2
-                return left == right ? $0.offset < $1.offset : left < right
-            }
-            .map(\.element)
-    }
-
-    var hasRejectOnceOption: Bool {
-        options.contains { Self.optionKind($0) == "reject_once" }
-    }
-}
-
-private struct SessionControlState {
-    var configOptions: [[String: Any]] = []
-    var modes: [[String: Any]] = []
-    var currentModeID: String?
-}
-
 private struct SessionPresentationState {
     var plan: [[String: Any]] = []
     var usage: [String: Any] = [:]
@@ -101,6 +36,9 @@ final class DesktopModel: ObservableObject {
         didSet {
             guard selectedSessionID != oldValue else { return }
             queuedSendRequest = nil
+            if let oldValue, openSessionIDs.contains(oldValue) || sessionLoadGenerations[oldValue] != nil {
+                itemCache[oldValue] = items
+            }
             let previous = ComposerDraft(text: draft, files: attachedFiles)
             if let oldValue { sessionDrafts[oldValue] = previous } else { unassignedDraft = previous }
             let next =
@@ -110,7 +48,8 @@ final class DesktopModel: ObservableObject {
             attachedFiles = next.files
         }
     }
-    @Published var items: [ChatItem] = []
+    // Notify after in-place edits so streaming a chunk does not copy the transcript.
+    var items: [ChatItem] = [] { didSet { objectWillChange.send() } }
     @Published var draft = "" {
         didSet {
             if draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, attachedFiles.isEmpty {
@@ -216,22 +155,7 @@ final class DesktopModel: ObservableObject {
     private let activityOwner = UUID()
     private var isClosed = false
     private var sessionMutationGeneration = UUID()
-    private var cachedProjectGroups: ProjectGroupsCache?
-
-    private struct ProjectGroupsCache {
-        let sessionGeneration: UUID
-        let projectPaths: [String]
-        let hiddenProjectPaths: Set<String>
-        let workspacePath: String?
-        let groups: [ProjectGroup]
-    }
-
-    private static let activityFormatter = ISO8601DateFormatter()
-    private static let fractionalActivityFormatter: ISO8601DateFormatter = {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return formatter
-    }()
+    private let sessionIndex = SessionIndex()
 
     init(
         restoreWorkspace: Bool = true, sessionRequest: SessionRequest? = nil,
@@ -372,7 +296,6 @@ final class DesktopModel: ObservableObject {
             return
         }
         if workspace?.standardizedFileURL == url, selectedSessionID == nil { return }
-        if let previous = selectedSessionID { itemCache[previous] = items }
         navigationGeneration = UUID()
         isLoadingSession = false
         workspace = url
@@ -498,17 +421,10 @@ final class DesktopModel: ObservableObject {
         }
     }
 
-    private static func activityTimestamp() -> String { activityFormatter.string(from: Date()) }
-
-    private static func activityDate(_ timestamp: String?) -> Date? {
-        guard let timestamp else { return nil }
-        return fractionalActivityFormatter.date(from: timestamp) ?? activityFormatter.date(from: timestamp)
-    }
-
     private func touchSession(_ id: String) {
         guard let index = sessions.firstIndex(where: { $0.id == id }) else { return }
         var session = sessions.remove(at: index)
-        session.updatedAt = Self.activityTimestamp()
+        session.updatedAt = SessionIndex.activityTimestamp()
         sessions.insert(session, at: 0)
     }
 
@@ -543,7 +459,7 @@ final class DesktopModel: ObservableObject {
         sidebarLibrary.updateActivity(owner: activityOwner, sessionIDs: busy, projectPaths: paths)
     }
 
-    private func connectWorkspace(_ url: URL) async {
+    private func resetForConnection(to url: URL) -> UUID {
         client.stop()
         let connection = UUID()
         connectionGeneration = connection
@@ -585,20 +501,32 @@ final class DesktopModel: ObservableObject {
         renamingSessionIDs = []
         canRenameSessions = false
         sidebarLibrary.addProject(url.path)
+        return connection
+    }
+
+    private func configureConnection(_ initialized: [String: Any]) {
+        configureSessionCapabilities(initialized)
+        let capabilities = initialized["agentCapabilities"] as? [String: Any]
+        let promptCapabilities = capabilities?["promptCapabilities"] as? [String: Any]
+        supportsImageInput = promptCapabilities?["image"] as? Bool ?? false
+        evaluation.connect(
+            supported: EvaluationCapability.supported(by: initialized),
+            supportsScoring: EvaluationCapability.supportsScoring(by: initialized)
+        ) {
+            [weak self] method, params in
+            guard let self else { throw ACPError.disconnected }
+            return try await self.client.request(method, params: params, timeoutSeconds: 10)
+        }
+        isConnected = true
+    }
+
+    private func connectWorkspace(_ url: URL) async {
+        let connection = resetForConnection(to: url)
         do {
             try client.start(workspace: url)
             let initialized = try await client.initialize()
             guard connectionGeneration == connection else { return }
-            configureSessionCapabilities(initialized)
-            let capabilities = initialized["agentCapabilities"] as? [String: Any]
-            let promptCapabilities = capabilities?["promptCapabilities"] as? [String: Any]
-            supportsImageInput = promptCapabilities?["image"] as? Bool ?? false
-            evaluation.connect(supported: EvaluationCapability.supported(by: initialized)) {
-                [weak self] method, params in
-                guard let self else { throw ACPError.disconnected }
-                return try await self.client.request(method, params: params, timeoutSeconds: 10)
-            }
-            isConnected = true
+            configureConnection(initialized)
             UserDefaults.standard.set(url.path, forKey: "lastWorkspace")
             await refreshSessions()
         } catch {
@@ -614,60 +542,11 @@ final class DesktopModel: ObservableObject {
         if connectionGeneration == connection { isConnecting = false }
     }
 
-    static func projectName(for cwd: String) -> String {
-        let parts = cwd.split(separator: "/")
-        if let wtIndex = parts.firstIndex(of: "worktrees"), wtIndex + 1 < parts.count {
-            return String(parts[wtIndex + 1])
-        }
-        if let pIndex = parts.firstIndex(of: "Projects"), pIndex + 1 < parts.count {
-            return String(parts[pIndex + 1])
-        }
-        let last = URL(fileURLWithPath: cwd).lastPathComponent
-        return last.isEmpty ? "Project" : last
-    }
-
     var projectGroups: [ProjectGroup] {
-        let projectPaths = sidebarLibrary.projectPaths
-        let hiddenProjectPaths = sidebarLibrary.hiddenProjectPaths
-        let activePath = workspace?.standardizedFileURL.path
-        if let cachedProjectGroups,
-            cachedProjectGroups.sessionGeneration == sessionMutationGeneration,
-            cachedProjectGroups.projectPaths == projectPaths,
-            cachedProjectGroups.hiddenProjectPaths == hiddenProjectPaths,
-            cachedProjectGroups.workspacePath == activePath
-        {
-            return cachedProjectGroups.groups
-        }
-
-        // Model updates include every draft edit and streamed chunk. Reuse the sidebar
-        // index until its own inputs change, and parse dates outside the sort comparator.
-        var map: [String: [(session: DesktopSession, activity: Date)]] = [:]
-        for session in sessions {
-            let path = URL(fileURLWithPath: session.cwd).standardizedFileURL.path
-            guard !hiddenProjectPaths.contains(path) else { continue }
-            map[path, default: []].append((session, Self.activityDate(session.updatedAt) ?? .distantPast))
-        }
-        for path in projectPaths where !hiddenProjectPaths.contains(path) {
-            if map[path] == nil { map[path] = [] }
-        }
-        if let activePath, map[activePath] == nil { map[activePath] = [] }
-        var groups = map.map { path, entries in
-            ProjectGroup(
-                name: Self.projectName(for: path), path: path,
-                sessions: entries.sorted { $0.activity > $1.activity }.map(\.session))
-        }
-        groups.sort { a, b in
-            if (a.path == activePath) != (b.path == activePath) { return a.path == activePath }
-            let order = a.name.localizedStandardCompare(b.name)
-            return order == .orderedSame ? a.path < b.path : order == .orderedAscending
-        }
-        cachedProjectGroups = ProjectGroupsCache(
-            sessionGeneration: sessionMutationGeneration,
-            projectPaths: projectPaths,
-            hiddenProjectPaths: hiddenProjectPaths,
-            workspacePath: activePath,
-            groups: groups)
-        return groups
+        sessionIndex.groups(
+            sessions: sessions, sessionMutationGeneration: sessionMutationGeneration,
+            projectPaths: sidebarLibrary.projectPaths, hiddenProjectPaths: sidebarLibrary.hiddenProjectPaths,
+            activePath: workspace?.standardizedFileURL.path)
     }
 
     func refreshSessions() async {
@@ -675,7 +554,7 @@ final class DesktopModel: ObservableObject {
         let connection = connectionGeneration
         let snapshot = sessionMutationGeneration
         do {
-            var entries: [[String: Any]] = []
+            var entries: [DesktopSession] = []
             var cursor: String?
             var seen = Set<String>()
             repeat {
@@ -683,24 +562,28 @@ final class DesktopModel: ObservableObject {
                 if let cursor { params["cursor"] = cursor }
                 let result = try await sessionRequest("session/list", params)
                 guard connectionGeneration == connection, sessionMutationGeneration == snapshot else { return }
-                entries.append(contentsOf: result["sessions"] as? [[String: Any]] ?? [])
+                let page = result["sessions"] as? [[String: Any]] ?? []
+                entries.append(contentsOf: page.compactMap(Self.decodeSession))
                 cursor = result["nextCursor"] as? String
                 if let cursor, !seen.insert(cursor).inserted { throw ACPError.invalidResponse }
             } while cursor != nil
-            sessions = entries.compactMap { entry in
-                guard let id = entry["sessionId"] as? String,
-                    let cwd = entry["cwd"] as? String
-                else { return nil }
-                return DesktopSession(
-                    id: id,
-                    cwd: cwd,
-                    title: Self.sessionTitle(entry),
-                    updatedAt: entry["updatedAt"] as? String
-                )
-            }
+            sessions = entries
         } catch {
-            if connectionGeneration == connection { errorText = error.localizedDescription }
+            guard connectionGeneration == connection, sessionMutationGeneration == snapshot else { return }
+            errorText = error.localizedDescription
         }
+    }
+
+    private static func decodeSession(_ entry: [String: Any]) -> DesktopSession? {
+        guard let id = entry["sessionId"] as? String,
+            let cwd = entry["cwd"] as? String
+        else { return nil }
+        return DesktopSession(
+            id: id,
+            cwd: cwd,
+            title: Self.sessionTitle(entry),
+            updatedAt: entry["updatedAt"] as? String
+        )
     }
 
     @discardableResult
@@ -739,7 +622,7 @@ final class DesktopModel: ObservableObject {
             sessionWorkspaces[id] = URL(fileURLWithPath: targetCwd).standardizedFileURL
             sidebarLibrary.addProject(targetCwd)
             let newSession = DesktopSession(
-                id: id, cwd: targetCwd, title: "New conversation", updatedAt: Self.activityTimestamp())
+                id: id, cwd: targetCwd, title: "New conversation", updatedAt: SessionIndex.activityTimestamp())
             if !sessions.contains(where: { $0.id == id }) { sessions.insert(newSession, at: 0) }
             guard navigationGeneration == navigation else { return nil }
             restoreSessionControls(for: id)
@@ -747,7 +630,6 @@ final class DesktopModel: ObservableObject {
                 workspace = URL(fileURLWithPath: targetCwd)
                 UserDefaults.standard.set(targetCwd, forKey: "lastWorkspace")
             }
-            if let previous = selectedSessionID { itemCache[previous] = items }
             let pendingDraft =
                 beganWithoutSession && selectedSessionID == nil
                 ? ComposerDraft(text: draft, files: attachedFiles) : nil
@@ -784,13 +666,12 @@ final class DesktopModel: ObservableObject {
                 isLoadingSession = false
             }
         }
-        if let previous = selectedSessionID { itemCache[previous] = items }
         evaluation.select(nil)
         selectedSessionID = id
         unreadSessionIDs.remove(id)
         loadedSessionID = nil
         restoreSessionPresentation(for: id)
-        items = itemCache[id] ?? []
+        items = itemCache.removeValue(forKey: id) ?? []
         errorText = sessionErrors[id]
         sidebarLibrary.addProject(session.cwd)
         sessionWorkspaces[id] = sessionWorkspaces[id] ?? URL(fileURLWithPath: session.cwd).standardizedFileURL
@@ -820,9 +701,8 @@ final class DesktopModel: ObservableObject {
             if sessionLoadGenerations[id] == navigation { sessionLoadGenerations.removeValue(forKey: id) }
         }
         do {
-            let method = itemCache[id] == nil ? "session/load" : "session/resume"
             let result = try await sessionRequest(
-                method,
+                items.isEmpty ? "session/load" : "session/resume",
                 [
                     "sessionId": id, "cwd": session.cwd, "mcpServers": [],
                 ])
@@ -836,6 +716,7 @@ final class DesktopModel: ObservableObject {
             evaluation.select(id)
         } catch {
             if connectionGeneration == connection, sessionLoadGenerations[id] == navigation {
+                itemCache.removeValue(forKey: id)
                 sessionOutcomes[id] = .loadFailed
                 sessionErrors[id] = error.localizedDescription
                 if selectedSessionID == id {
@@ -856,6 +737,9 @@ final class DesktopModel: ObservableObject {
             _ = try await sessionRequest("session/close", ["sessionId": id])
             guard connectionGeneration == connection else { return }
             openSessionIDs.remove(id)
+            itemCache.removeValue(forKey: id)
+            sessionWorkspaces.removeValue(forKey: id)
+            lastPrompts.removeValue(forKey: id)
             sessionLoadGenerations.removeValue(forKey: id)
             sessionControlCache.removeValue(forKey: id)
             sessionPresentationCache.removeValue(forKey: id)
@@ -870,7 +754,6 @@ final class DesktopModel: ObservableObject {
                 isLoadingSession = false
                 isCreatingSession = false
                 creatingProjectPath = nil
-                itemCache[id] = items
                 evaluation.select(nil)
                 selectedSessionID = nil
                 loadedSessionID = nil
@@ -975,7 +858,6 @@ final class DesktopModel: ObservableObject {
                 kind: .user,
                 text: ([content] + files.map { "@\($0.lastPathComponent)" })
                     .filter { !$0.isEmpty }.joined(separator: "\n")))
-        itemCache[id] = items
         if let index = sessions.firstIndex(where: { $0.id == id }), sessions[index].title == "New conversation" {
             sessions[index].title = String(
                 (content.isEmpty ? files.first?.lastPathComponent ?? "Conversation" : content).prefix(48))
@@ -1020,7 +902,6 @@ final class DesktopModel: ObservableObject {
         if let error { sessionErrors[sessionID] = error }
         if selectedSessionID != sessionID { unreadSessionIDs.insert(sessionID) } else if let error { errorText = error }
         touchSession(sessionID)
-        if selectedSessionID == sessionID { itemCache[sessionID] = items }
         if let request = queuedSendRequest, request.sessionID == sessionID {
             if outcome == .completed, selectedSessionID == sessionID, error == nil {
                 // Keep the request cancellable until dispatch, and recheck its
@@ -1055,46 +936,7 @@ final class DesktopModel: ObservableObject {
         guard option?.currentValue != value else { return }
         let name = option?.name ?? optionID
         let valueName = option?.name(for: value) ?? value
-        let connection = connectionGeneration
-        let update = UUID()
-        pendingSessionControls[id] = update
-        errorText = nil
-        sessionConfigurationFeedback[id] = ComposerConfigurationFeedback(
-            kind: .applying, title: "Applying \(name): \(valueName)…",
-            detail: "Waiting for the agent to confirm this conversation's setting.")
-        defer { if pendingSessionControls[id] == update { pendingSessionControls.removeValue(forKey: id) } }
-        do {
-            let result = try await sessionRequest(
-                "session/set_config_option",
-                [
-                    "sessionId": id, "configId": optionID, "value": value,
-                ])
-            guard connectionGeneration == connection, pendingSessionControls[id] == update else { return }
-            guard let options = result["configOptions"] as? [[String: Any]] else {
-                throw ACPError.invalidResponse
-            }
-            var controls = sessionControlCache[id] ?? SessionControlState()
-            controls.configOptions = options
-            sessionControlCache[id] = controls
-            if selectedSessionID == id, loadedSessionID == id {
-                configOptions = controls.configOptions
-            }
-            guard let confirmed = options.first(where: { $0["id"] as? String == optionID }),
-                confirmed["currentValue"] as? String == value
-            else {
-                throw ACPError.remote(
-                    "The agent did not confirm \(name): \(valueName). Check the current setting and try again.")
-            }
-            sessionConfigurationFeedback[id] = ComposerConfigurationFeedback(
-                kind: .applied, title: "\(name): \(valueName) applied",
-                detail: "The current settings below apply to the next message in this conversation.")
-        } catch {
-            if connectionGeneration == connection, pendingSessionControls[id] == update {
-                sessionConfigurationFeedback[id] = ComposerConfigurationFeedback(
-                    kind: .failed, title: "\(name) change failed", detail: error.localizedDescription)
-                if selectedSessionID == id { errorText = error.localizedDescription }
-            }
-        }
+        await changeControl(.option(id: optionID, value: value, name: name, valueName: valueName), for: id)
     }
 
     func applyConfigOptions(_ options: [[String: Any]], for sessionID: String) {
@@ -1109,36 +951,58 @@ final class DesktopModel: ObservableObject {
         guard let id = selectedSessionID,
             canChangeSessionConfiguration,
             currentModeID != modeID,
-            availableSessionModes.contains(where: { $0["id"] as? String == modeID })
+            let mode = availableSessionModes.first(where: { $0["id"] as? String == modeID })
         else { return }
+        let modeName = mode["name"] as? String ?? modeID
+        await changeControl(.mode(id: modeID, name: modeName), for: id)
+    }
+
+    private func changeControl(_ change: SessionControlChange, for id: String) async {
         let connection = connectionGeneration
         let update = UUID()
-        let modeName = availableSessionModes.first { $0["id"] as? String == modeID }?["name"] as? String ?? modeID
         pendingSessionControls[id] = update
         errorText = nil
         sessionConfigurationFeedback[id] = ComposerConfigurationFeedback(
-            kind: .applying, title: "Applying Mode: \(modeName)…",
+            kind: .applying, title: "Applying \(change.label)…",
             detail: "Waiting for the agent to confirm this conversation's setting.")
         defer { if pendingSessionControls[id] == update { pendingSessionControls.removeValue(forKey: id) } }
         do {
-            _ = try await sessionRequest(
-                "session/set_mode",
-                [
-                    "sessionId": id, "modeId": modeID,
-                ])
+            let request = change.request(for: id)
+            let result = try await sessionRequest(request.method, request.params)
             guard connectionGeneration == connection, pendingSessionControls[id] == update else { return }
-            var controls = sessionControlCache[id] ?? SessionControlState()
-            controls.currentModeID = modeID
-            sessionControlCache[id] = controls
-            if selectedSessionID == id, loadedSessionID == id { currentModeID = modeID }
+            try confirmControl(change, result: result, for: id)
             sessionConfigurationFeedback[id] = ComposerConfigurationFeedback(
-                kind: .applied, title: "Mode: \(modeName) applied",
+                kind: .applied, title: "\(change.label) applied",
                 detail: "The current settings below apply to the next message in this conversation.")
         } catch {
             if connectionGeneration == connection, pendingSessionControls[id] == update {
                 sessionConfigurationFeedback[id] = ComposerConfigurationFeedback(
-                    kind: .failed, title: "Mode change failed", detail: error.localizedDescription)
+                    kind: .failed, title: "\(change.name) change failed", detail: error.localizedDescription)
                 if selectedSessionID == id { errorText = error.localizedDescription }
+            }
+        }
+    }
+
+    private func confirmControl(_ change: SessionControlChange, result: [String: Any], for id: String) throws {
+        var controls = sessionControlCache[id] ?? SessionControlState()
+        let visible = selectedSessionID == id && loadedSessionID == id
+        switch change {
+        case .mode(let modeID, _):
+            controls.currentModeID = modeID
+            sessionControlCache[id] = controls
+            if visible { currentModeID = modeID }
+        case .option(let optionID, let value, _, _):
+            guard let options = result["configOptions"] as? [[String: Any]] else {
+                throw ACPError.invalidResponse
+            }
+            controls.configOptions = options
+            sessionControlCache[id] = controls
+            if visible { configOptions = options }
+            guard let confirmed = options.first(where: { $0["id"] as? String == optionID }),
+                confirmed["currentValue"] as? String == value
+            else {
+                throw ACPError.remote(
+                    "The agent did not confirm \(change.label). Check the current setting and try again.")
             }
         }
     }
@@ -1323,126 +1187,12 @@ final class DesktopModel: ObservableObject {
             if isSelected { restoreSessionPresentation(for: sessionID) }
             return
         }
-        if !isSelected,
-            ![
-                "user_message_chunk", "agent_message_chunk", "agent_thought_chunk",
-                "tool_call", "tool_call_update",
-            ].contains(kind)
-        {
-            return
+        let running = activeRuns[sessionID] != nil
+        if isSelected {
+            Self.applyTranscriptUpdate(kind, update: update, isRunning: running, to: &items)
+        } else if running || openSessionIDs.contains(sessionID) || sessionLoadGenerations[sessionID] != nil {
+            Self.applyTranscriptUpdate(kind, update: update, isRunning: running, to: &itemCache[sessionID, default: []])
         }
-        var items = isSelected ? self.items : itemCache[sessionID] ?? []
-        switch kind {
-        case "user_message_chunk":
-            // A live prompt is already shown optimistically; replay needs this.
-            if activeRuns[sessionID] == nil { Self.appendChunk(Self.contentText(update), kind: .user, to: &items) }
-        case "agent_message_chunk": Self.appendChunk(Self.contentText(update), kind: .assistant, to: &items)
-        case "agent_thought_chunk": Self.appendChunk(Self.contentText(update), kind: .thought, to: &items)
-        case "tool_call", "tool_call_update":
-            let toolID = update["toolCallId"] as? String
-            let fields = (update["fields"] as? [String: Any]) ?? [:]
-            let title = (fields["title"] as? String) ?? (update["title"] as? String)
-            let status = (fields["status"] as? String) ?? (update["status"] as? String)
-            let toolKind = (fields["kind"] as? String) ?? (update["kind"] as? String)
-            let content = (fields["content"] as? [[String: Any]]) ?? (update["content"] as? [[String: Any]])
-            let rawOutput = fields["rawOutput"] ?? update["rawOutput"]
-            let rawInput = fields["rawInput"] ?? update["rawInput"]
-            let locations = (fields["locations"] as? [[String: Any]]) ?? (update["locations"] as? [[String: Any]])
-            let path = locations?.first?["path"] as? String
-
-            let newDetail =
-                (content != nil ? Self.toolDetail(content!) : nil)
-                ?? Self.jsonDetail(rawOutput)
-                ?? Self.jsonDetail(rawInput)
-
-            if let toolID, let index = items.firstIndex(where: { $0.toolID == toolID }) {
-                if let title { items[index].text = title }
-                if let status { items[index].status = status }
-                if let toolKind { items[index].toolKind = toolKind }
-                if let newDetail, !newDetail.isEmpty { items[index].detail = newDetail }
-                if let path { items[index].path = path }
-            } else {
-                items.append(
-                    ChatItem(
-                        kind: .tool,
-                        text: title ?? "Tool call",
-                        status: status,
-                        toolID: toolID,
-                        toolKind: toolKind,
-                        detail: newDetail,
-                        path: path
-                    ))
-            }
-        case "session_info_update":
-            if let title = update["title"] as? String,
-                let index = sessions.firstIndex(where: { $0.id == sessionID })
-            {
-                sessions[index].title = title
-            }
-        default: break
-        }
-        itemCache[sessionID] = items
-        if isSelected { self.items = items }
-    }
-
-    private static func appendChunk(_ text: String, kind: ChatItem.Kind, to items: inout [ChatItem]) {
-        guard !text.isEmpty else { return }
-        if let last = items.indices.last, items[last].kind == kind {
-            items[last].text += text
-        } else {
-            items.append(ChatItem(kind: kind, text: text))
-        }
-    }
-
-    private static func contentText(_ update: [String: Any]) -> String {
-        guard let content = update["content"] as? [String: Any] else { return "" }
-        switch content["type"] as? String {
-        case "text": return content["text"] as? String ?? ""
-        case "resource_link": return (content["uri"] as? String).map { "@\($0)" } ?? ""
-        case "image": return "[Image]"
-        case "audio": return "[Audio]"
-        case "resource": return "[Resource]"
-        default: return ""
-        }
-    }
-
-    static func toolDetail(_ blocks: [[String: Any]]) -> String? {
-        let parts = blocks.compactMap { block -> String? in
-            switch block["type"] as? String {
-            case "content":
-                if let content = block["content"] as? [String: Any] {
-                    if let text = content["text"] as? String { return text }
-                    if let type = content["type"] as? String { return "[\(type) content]" }
-                } else if let text = block["content"] as? String {
-                    return text
-                } else if let text = block["text"] as? String {
-                    return text
-                }
-                return nil
-            case "diff":
-                let path = block["path"] as? String ?? "File"
-                let old = block["oldText"] as? String
-                let new = block["newText"] as? String ?? ""
-                return "\(path)\n\(old.map { "− \($0)\n" } ?? "")+ \(new)"
-            case "terminal":
-                return (block["terminalId"] as? String).map { "Terminal \($0)" }
-            default:
-                if let text = block["text"] as? String { return text }
-                if let content = block["content"] as? String { return content }
-                return Self.jsonDetail(block)
-            }
-        }
-        let joined = parts.joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
-        return joined.isEmpty ? nil : joined
-    }
-
-    private static func jsonDetail(_ value: Any?) -> String? {
-        guard let value, JSONSerialization.isValidJSONObject(value),
-            let data = try? JSONSerialization.data(withJSONObject: value, options: [.prettyPrinted, .sortedKeys])
-        else {
-            return value as? String
-        }
-        return String(data: data, encoding: .utf8)
     }
 
     private static func sessionTitle(_ entry: [String: Any]) -> String {
