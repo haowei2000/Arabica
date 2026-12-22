@@ -173,14 +173,13 @@ pub struct SessionRecord {
 }
 
 impl SessionRecord {
-    fn runtime_history(&self) -> Vec<EventEnvelope> {
+    fn runtime_history(&self) -> std::borrow::Cow<'_, [EventEnvelope]> {
         if self.base_events.is_empty() {
-            return self.events.clone();
+            return self.events.as_slice().into();
         }
-        let mut history = Vec::with_capacity(self.base_events.len() + self.events.len());
-        history.extend_from_slice(&self.base_events);
-        history.extend_from_slice(&self.events);
-        history
+        [self.base_events.as_slice(), self.events.as_slice()]
+            .concat()
+            .into()
     }
 
     /// Append one canonical Event and, if a host attached one, notify the
@@ -253,6 +252,10 @@ impl<'a> SessionRuntimeEventLog<'a> {
 
 impl RuntimeEventLog for SessionRuntimeEventLog<'_> {
     fn snapshot(&self) -> Vec<EventEnvelope> {
+        self.session.runtime_history().into_owned()
+    }
+
+    fn history(&self) -> std::borrow::Cow<'_, [EventEnvelope]> {
         self.session.runtime_history()
     }
 
@@ -485,17 +488,14 @@ impl<R: RuntimeEngine> SessionManager<R> {
                 ))
             }
             Command::SessionFork { source_session_id } => {
-                let source = self
-                    .sessions
-                    .get(&source_session_id)
-                    .cloned()
-                    .ok_or_else(|| {
-                        SessionError::new(
-                            ErrorCode::SessionNotFound,
-                            format!("session not found: {source_session_id}"),
-                        )
-                    })?;
-                let inherited_events = source.runtime_history();
+                let source = self.sessions.get(&source_session_id).ok_or_else(|| {
+                    SessionError::new(
+                        ErrorCode::SessionNotFound,
+                        format!("session not found: {source_session_id}"),
+                    )
+                })?;
+                let inherited_events = source.runtime_history().into_owned();
+                let workspace_id = source.workspace_id.clone();
                 let session_id = self.allocate_session_id();
                 self.runtime
                     .fork_session(&source_session_id, &session_id)
@@ -506,7 +506,7 @@ impl<R: RuntimeEngine> SessionManager<R> {
                     session_id.clone(),
                     SessionRecord {
                         id: session_id.clone(),
-                        workspace_id: source.workspace_id,
+                        workspace_id,
                         parent_session_id: Some(source_session_id.clone()),
                         status: SessionStatus::Active,
                         runs: BTreeMap::new(),
@@ -1146,6 +1146,10 @@ mod tests {
             .await
             .expect("session is created");
         let session_id = created[0].session_id.clone();
+        assert!(matches!(
+            manager.session(&session_id).unwrap().runtime_history(),
+            std::borrow::Cow::Borrowed(_)
+        ));
 
         let events = manager
             .handle(command(

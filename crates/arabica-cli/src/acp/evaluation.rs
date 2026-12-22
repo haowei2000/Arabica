@@ -37,11 +37,21 @@ macro_rules! request {
 request!(GetEvaluationRequest, "_arabica/evaluation/get");
 request!(RefreshEvaluationRequest, "_arabica/evaluation/refresh");
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum PolicyAction {
+    Propose,
+    Approve,
+    Reject,
+    Activate,
+    Rollback,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct PolicyActionRequest {
     pub session_id: SessionId,
-    pub action: String,
+    pub action: PolicyAction,
     pub policy_id: Option<String>,
     pub version: Option<u64>,
     pub target_version: Option<u64>,
@@ -120,7 +130,7 @@ pub(super) fn query(
     serde_json::to_value(view).map_err(|_| Error::internal_error())
 }
 
-pub(super) async fn policy_action(
+pub(super) fn policy_action(
     state: &super::AcpState,
     req: &PolicyActionRequest,
 ) -> Result<serde_json::Value, Error> {
@@ -130,61 +140,35 @@ pub(super) async fn policy_action(
     let home = &state.arabica_home;
     let mut db = arabica_adapters::SqliteEvaluationStore::open(&home.join("evaluation.sqlite3"))
         .map_err(|e| Error::internal_error().data(e.to_string()))?;
+    let policy_id = || {
+        req.policy_id
+            .as_deref()
+            .ok_or_else(|| Error::invalid_params().data("missing policyId"))
+    };
+    let version = || {
+        req.version
+            .ok_or_else(|| Error::invalid_params().data("missing version"))
+    };
 
-    match req.action.as_str() {
-        "approve" => {
-            let pid = req
-                .policy_id
-                .as_deref()
-                .ok_or_else(|| Error::invalid_params().data("missing policyId"))?;
-            let v = req
-                .version
-                .ok_or_else(|| Error::invalid_params().data("missing version"))?;
-            db.approve_policy(pid, v)
-                .map_err(|e| Error::internal_error().data(e.to_string()))?;
+    match req.action {
+        PolicyAction::Approve => db.approve_policy(policy_id()?, version()?),
+        PolicyAction::Reject => db.reject_policy(policy_id()?, version()?),
+        PolicyAction::Activate => db.activate_policy_version(policy_id()?, version()?),
+        PolicyAction::Rollback => db.rollback_policy(policy_id()?, req.target_version),
+        PolicyAction::Propose => {
+            crate::evaluation::propose_policies(
+                &mut db,
+                home,
+                &entry.cwd,
+                Some(entry.arabica_session_id.0.clone()),
+                req.policy_id.clone(),
+                Some(crate::host::workspace_id_for(&entry.cwd).0),
+            )
+            .map_err(|e| Error::internal_error().data(e.to_string()))?;
+            return query(state, &req.session_id, false);
         }
-        "reject" => {
-            let pid = req
-                .policy_id
-                .as_deref()
-                .ok_or_else(|| Error::invalid_params().data("missing policyId"))?;
-            let v = req
-                .version
-                .ok_or_else(|| Error::invalid_params().data("missing version"))?;
-            db.reject_policy(pid, v)
-                .map_err(|e| Error::internal_error().data(e.to_string()))?;
-        }
-        "activate" => {
-            let pid = req
-                .policy_id
-                .as_deref()
-                .ok_or_else(|| Error::invalid_params().data("missing policyId"))?;
-            let v = req
-                .version
-                .ok_or_else(|| Error::invalid_params().data("missing version"))?;
-            db.activate_policy_version(pid, v)
-                .map_err(|e| Error::internal_error().data(e.to_string()))?;
-        }
-        "rollback" => {
-            let pid = req
-                .policy_id
-                .as_deref()
-                .ok_or_else(|| Error::invalid_params().data("missing policyId"))?;
-            db.rollback_policy(pid, req.target_version)
-                .map_err(|e| Error::internal_error().data(e.to_string()))?;
-        }
-        "propose" => {
-            let _ = crate::evaluation::run(crate::evaluation::EvaluationAction::Propose {
-                session_id: Some(entry.arabica_session_id.0.clone()),
-                policy_id: req.policy_id.clone(),
-                workspace_id: Some(crate::host::workspace_id_for(&entry.cwd).0),
-                json: false,
-            })
-            .await;
-        }
-        _ => return Err(Error::invalid_params().data("unsupported policy action")),
     }
-
+    .map_err(|e| Error::internal_error().data(e.to_string()))?;
     query(state, &req.session_id, false)
 }
 

@@ -393,6 +393,37 @@ final class EvaluationModelTests: XCTestCase {
         XCTAssertNil(model.message)
     }
 
+    func testCancelledApprovalDoesNotActivateOrPublishSuccess() async {
+        let model = EvaluationModel()
+        var actions: [String] = []
+        model.connect(supported: true) { _, params in
+            actions.append(params["action"] as! String)
+            withUnsafeCurrentTask { $0?.cancel() }
+            return self.view()
+        }
+        model.select("session")
+        let operation = Task { await model.quickApplyPolicy(policyId: "default", version: 3) }
+        await operation.value
+        XCTAssertEqual(actions, ["approve"])
+        XCTAssertNil(model.message)
+        XCTAssertFalse(model.isMutating)
+    }
+
+    func testQuickApplyStopsWhenApprovalChangesSession() async {
+        let model = EvaluationModel()
+        var actions: [String] = []
+        model.connect(supported: true) { _, params in
+            actions.append(params["action"] as! String)
+            model.select("other")
+            return self.view()
+        }
+        model.select("session")
+        await model.quickApplyPolicy(policyId: "default", version: 3)
+        XCTAssertEqual(actions, ["approve"])
+        XCTAssertNil(model.message)
+        XCTAssertNil(model.snapshot)
+    }
+
     func testSilentPollingDoesNotBlockConcurrentPolicyAction() async {
         let model = EvaluationModel()
         var pollContinuation: CheckedContinuation<[String: Any], Error>?
@@ -418,8 +449,13 @@ final class EvaluationModelTests: XCTestCase {
         XCTAssertTrue(actionCalled)
         XCTAssertFalse(model.isMutating)
 
-        pollContinuation?.resume(returning: view(report: true))
+        var old = view()
+        var report = old["report"] as! [String: Any]
+        report["checkpoint"] = ["session_id": "session", "workspace_id": "workspace", "sequence": 41]
+        old["report"] = report
+        pollContinuation?.resume(returning: old)
         await pollTask.value
+        XCTAssertEqual(model.snapshot?.report?.checkpoint.sequence, 42)
         XCTAssertFalse(model.isPolling)
     }
 

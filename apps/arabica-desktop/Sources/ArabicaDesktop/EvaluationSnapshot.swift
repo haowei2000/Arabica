@@ -1,0 +1,222 @@
+import Foundation
+
+struct EvaluationCapability: Equatable {
+    static func supported(by result: [String: Any]) -> Bool {
+        guard let meta = result["_meta"] as? [String: Any],
+              let capability = meta["arabica.evaluation"] as? [String: Any] else { return false }
+        return capability["schemaVersion"] as? Int == 1
+            && capability["get"] as? String == "_arabica/evaluation/get"
+            && capability["refresh"] as? String == "_arabica/evaluation/refresh"
+    }
+
+    static func supportsScoring(by result: [String: Any]) -> Bool {
+        guard supported(by: result),
+              let meta = result["_meta"] as? [String: Any],
+              let capability = meta["arabica.evaluation"] as? [String: Any] else { return false }
+        return capability["score"] as? String == "_arabica/evaluation/score"
+    }
+}
+
+struct EvaluationSnapshot: Decodable, Equatable, Sendable {
+    let schema_version: Int
+    let session_id: String
+    let workspace_id: String
+    let worker_status: WorkerStatus?
+    let refresh_accepted: Bool?
+    let report: Report?
+    let policies: [PolicyRecord]?
+
+    struct PolicyRecord: Decodable, Equatable, Sendable, Identifiable {
+        var id: String { "\(policy_id)-v\(version)" }
+        let policy_id: String
+        let version: UInt64
+        let status: String
+        let policy: PolicyDetails
+        let reason: String
+        let proposal: Proposal?
+        let activated_at: String?
+
+        struct PolicyDetails: Decodable, Equatable, Sendable {
+            let default_model: String
+            let after_tool_success: String?
+            let after_tool_error: String?
+            let recovery_model: String?
+            let recovery_after_no_progress_steps: Int?
+            let minimum_model_dwell_steps: Int?
+            let tool_routes: [ToolRoute]?
+        }
+
+        struct ToolRoute: Decodable, Equatable, Sendable, Identifiable {
+            let id: String
+            let model: String
+            let priority: Int?
+        }
+    }
+
+    struct Proposal: Decodable, Equatable, Sendable {
+        let proposal_id: String
+        let base_policy_id: String
+        let base_version: UInt64
+        let candidate_version: UInt64
+        let rationale: String
+        let evidence: ProposalEvidence
+    }
+
+    struct ProposalEvidence: Decodable, Equatable, Sendable {
+        let metric: String
+        let observed_value: String
+        let threshold: String
+        let category: String?
+        let source_fingerprint: String?
+        let tool_name: String?
+    }
+
+    struct WorkerStatus: Decodable, Equatable, Sendable {
+        let completed: UInt64
+        let failed: UInt64
+        let dropped: UInt64
+    }
+    struct Report: Decodable, Equatable, Sendable {
+        let checkpoint: Checkpoint
+        let context: Result
+        let model: Result
+        let runs: [Run]?
+    }
+    struct Run: Decodable, Equatable, Sendable, Identifiable {
+        var id: String { snapshot.run_id }
+        let snapshot: RunSnapshot
+        let acceptance: Acceptance?
+    }
+    struct RunSnapshot: Decodable, Equatable, Sendable {
+        let run_id: String
+        let session_id: String
+        let workspace_id: String
+        let terminal_status: String
+        let timing: Timing
+        let tools: [ObservedTool]?
+        let policy_fingerprints: [String]?
+    }
+    /// Mirrors the runtime's `ObservedTool`: a call that never finished
+    /// has neither field.
+    struct ObservedTool: Decodable, Equatable, Sendable, Identifiable {
+        var id: String { call_id }
+        let call_id: String
+        let name: String
+        let is_error: Bool?
+        /// `succeeded`, `failed`, `cancelled`, or `unknown`.
+        let runner_outcome: String?
+
+        var failed: Bool {
+            is_error == true || runner_outcome == "failed" || runner_outcome == "cancelled"
+        }
+    }
+    struct Timing: Decodable, Equatable, Sendable {
+        let queue_ms: UInt64?
+        let wall_ms: UInt64?
+        let approval_wait_ms: UInt64?
+        let active_ms: UInt64?
+        let first_response_ms: UInt64?
+        let model_call_ms_total: UInt64
+        let runner_ms_total: UInt64?
+        let model_calls: UInt64
+        let input_tokens: UInt64?
+        let output_tokens: UInt64?
+        let incomplete_tool_calls: UInt64?
+        let usage_reported_calls: UInt64
+
+        init(
+            queue_ms: UInt64? = nil,
+            wall_ms: UInt64? = nil,
+            approval_wait_ms: UInt64? = nil,
+            active_ms: UInt64? = nil,
+            first_response_ms: UInt64? = nil,
+            model_call_ms_total: UInt64,
+            runner_ms_total: UInt64? = nil,
+            model_calls: UInt64,
+            input_tokens: UInt64? = nil,
+            output_tokens: UInt64? = nil,
+            incomplete_tool_calls: UInt64? = nil,
+            usage_reported_calls: UInt64
+        ) {
+            self.queue_ms = queue_ms
+            self.wall_ms = wall_ms
+            self.approval_wait_ms = approval_wait_ms
+            self.active_ms = active_ms
+            self.first_response_ms = first_response_ms
+            self.model_call_ms_total = model_call_ms_total
+            self.runner_ms_total = runner_ms_total
+            self.model_calls = model_calls
+            self.input_tokens = input_tokens
+            self.output_tokens = output_tokens
+            self.incomplete_tool_calls = incomplete_tool_calls
+            self.usage_reported_calls = usage_reported_calls
+        }
+    }
+    struct Acceptance: Decodable, Equatable, Sendable {
+        let task_id: String?
+        let completion_bps: UInt32?
+        let coverage_bps: UInt32?
+        let verified_success: Bool?
+        let results: [CriterionResult]
+    }
+    struct CriterionResult: Decodable, Equatable, Sendable, Identifiable {
+        var id: String { criterion_id }
+        let criterion_id: String
+        let status: String
+        let evidence: String?
+    }
+    struct Checkpoint: Decodable, Equatable, Sendable {
+        let session_id: String
+        let workspace_id: String
+        let sequence: UInt64
+    }
+    struct Result: Decodable, Equatable, Sendable {
+        let plugin: Plugin
+        let evidence_fingerprint: String
+        let data: Results
+    }
+    struct Plugin: Decodable, Equatable, Sendable {
+        let id: String
+        let version: UInt64
+    }
+    struct Results: Decodable, Equatable, Sendable {
+        let groups: [Group]
+        let diagnostics: [Diagnostic]
+    }
+    struct Diagnostic: Decodable, Equatable, Sendable {
+        let type: String
+        let found: UInt64?
+        let required: UInt64?
+        let runs: UInt64?
+        var explanation: String {
+            switch type {
+            case "insufficient_samples": "Clustering needs \(required ?? 0) runs; \(found ?? 0) available."
+            case "missing_behavior_evidence": "\(runs ?? 0) runs lack behavior evidence."
+            case "missing_or_changing_model_registry": "\(runs ?? 0) runs were excluded because routing metadata was missing or changed."
+            default: "Additional evaluation diagnostics are available in the CLI report."
+            }
+        }
+    }
+    struct Group: Decodable, Equatable, Sendable {
+        let group_id: String
+        let sample_runs: UInt64
+        let routing_policy_fingerprint: String?
+        let model_registry_fingerprint: String?
+        let report: Metrics
+    }
+    struct Metrics: Decodable, Equatable, Sendable {
+        let items: [String: [String: UInt64]]?
+        let models: [String: [String: UInt64]]?
+    }
+
+    static func decode(_ result: [String: Any], session: String) throws -> Self {
+        let snapshot = try JSONDecoder().decode(Self.self, from: JSONSerialization.data(withJSONObject: result))
+        guard snapshot.schema_version == 1, snapshot.session_id == session,
+              snapshot.report == nil || (snapshot.report?.checkpoint.session_id == session
+                && snapshot.report?.checkpoint.workspace_id == snapshot.workspace_id),
+              (snapshot.report?.runs ?? []).allSatisfy({
+                  $0.snapshot.session_id == session && $0.snapshot.workspace_id == snapshot.workspace_id
+              }) else { throw ACPError.invalidResponse }
+        return snapshot
+    }
+}

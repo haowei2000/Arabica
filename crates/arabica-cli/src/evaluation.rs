@@ -445,112 +445,147 @@ fn run_policies(policy_id: Option<String>, json: bool) -> i32 {
     }
 }
 
+pub(super) fn propose_policies(
+    db: &mut arabica_adapters::SqliteEvaluationStore,
+    home: &Path,
+    cwd: &Path,
+    session_id: Option<String>,
+    policy_id: Option<String>,
+    workspace_id: Option<String>,
+) -> QualityResult<Vec<arabica_runtime::GeneratedPolicyRecord>> {
+    let base_records = if let Some(pid) = policy_id.as_deref() {
+        let active = db.get_active_policy(pid)?;
+        if let Some(act) = active {
+            vec![act]
+        } else {
+            db.list_policy_versions(Some(pid))?
+        }
+    } else {
+        let active_list = db.list_policy_versions(None)?;
+        if !active_list.is_empty() {
+            active_list
+        } else if let Ok(configured) = crate::config::user_config_blend_policies(home, cwd) {
+            let mut seeded = Vec::new();
+            for (_id, policy) in configured {
+                let seed = arabica_runtime::GeneratedPolicyRecord::new(
+                    policy.policy_id.clone(),
+                    policy.version,
+                    "active",
+                    policy,
+                    None,
+                    "configured base policy",
+                );
+                db.save_policy_version(&seed)?;
+                seeded.push(seed);
+            }
+            seeded
+        } else {
+            Vec::new()
+        }
+    };
+
+    if base_records.is_empty() {
+        return Err("no base policies found to propose candidates from".into());
+    }
+
+    let fast_models = vec![
+        "fast".into(),
+        "cheap".into(),
+        "haiku".into(),
+        "flash".into(),
+    ];
+    let strong_models = vec![
+        "strong".into(),
+        "opus".into(),
+        "sonnet".into(),
+        "pro".into(),
+    ];
+    let recovery_models = vec!["strong".into(), "recovery".into(), "opus".into()];
+    let catalog =
+        arabica_runtime::AvailableModelCatalog::new(fast_models, strong_models, recovery_models);
+
+    let mut tool_errors = Vec::new();
+    let mut report = None;
+    let mut evidence_fp = None;
+
+    if let Some(sid) = session_id {
+        let workspace = match workspace_id {
+            Some(id) => arabica_protocol::WorkspaceId::new(id),
+            None => crate::host::workspace_id_for(cwd),
+        };
+        let session = arabica_protocol::SessionId::new(sid);
+        let sessions = arabica_adapters::SqliteSessionRepository::new(home);
+        use arabica_session::SessionStore;
+        let stored = sessions.read(&workspace, &session)?;
+        let config = crate::config::user_config_evaluation(home).unwrap_or_default();
+        let evidence = arabica_runtime::EvaluationEvidence::from_history(&stored.events);
+        let registry = arabica_runtime::EvaluationRegistry::builtins(&config)?;
+        let model_eval = registry.model(&config.model_strategy, &evidence)?;
+        evidence_fp = Some(evidence.fingerprint.clone());
+
+        for env in &stored.events {
+            if let arabica_protocol::Event::ToolCallCompleted {
+                name,
+                is_error: true,
+                ..
+            } = &env.event
+            {
+                tool_errors.push((name.clone(), 1_u64));
+            }
+        }
+        if let Some(group) = model_eval.data.groups.first() {
+            report = Some(group.report.clone());
+        }
+    }
+
+    let mut proposed_records = Vec::new();
+    for base in &base_records {
+        let proposals = arabica_runtime::generate_bounded_proposals(
+            &base.policy,
+            &catalog,
+            &[],
+            report.as_ref(),
+            &tool_errors,
+            evidence_fp.clone(),
+        );
+        for prop in proposals {
+            let rec = arabica_runtime::GeneratedPolicyRecord::new(
+                prop.base_policy_id.clone(),
+                prop.candidate_version,
+                "candidate",
+                prop.proposed_policy.clone(),
+                prop.evidence.source_fingerprint.clone(),
+                prop.rationale.clone(),
+            )
+            .with_proposal(prop);
+            db.save_policy_version(&rec)?;
+            proposed_records.push(rec);
+        }
+    }
+
+    Ok(proposed_records)
+}
+
 fn run_propose(
     session_id: Option<String>,
     policy_id: Option<String>,
     workspace_id: Option<String>,
     json: bool,
 ) -> i32 {
-    let result = (|| -> Result<Vec<arabica_runtime::GeneratedPolicyRecord>, Box<dyn std::error::Error + Send + Sync>> {
-        let home = arabica_adapters::default_arabica_home()?;
-        let mut db = arabica_adapters::SqliteEvaluationStore::open(&home.join("evaluation.sqlite3"))?;
-
-        let base_records = if let Some(pid) = policy_id.as_deref() {
-            let active = db.get_active_policy(pid)?;
-            if let Some(act) = active {
-                vec![act]
-            } else {
-                db.list_policy_versions(Some(pid))?
-            }
-        } else {
-            let active_list = db.list_policy_versions(None)?;
-            if !active_list.is_empty() {
-                active_list
-            } else if let Ok(configured) = crate::config::user_config_blend_policies(&home, &std::env::current_dir()?) {
-                let mut seeded = Vec::new();
-                for (_id, policy) in configured {
-                    let seed = arabica_runtime::GeneratedPolicyRecord::new(
-                        policy.policy_id.clone(),
-                        policy.version,
-                        "active",
-                        policy,
-                        None,
-                        "configured base policy",
-                    );
-                    let _ = db.save_policy_version(&seed);
-                    seeded.push(seed);
-                }
-                seeded
-            } else {
-                Vec::new()
-            }
-        };
-
-        if base_records.is_empty() {
-            return Err("no base policies found to propose candidates from".into());
-        }
-
-        let fast_models = vec!["fast".into(), "cheap".into(), "haiku".into(), "flash".into()];
-        let strong_models = vec!["strong".into(), "opus".into(), "sonnet".into(), "pro".into()];
-        let recovery_models = vec!["strong".into(), "recovery".into(), "opus".into()];
-        let catalog = arabica_runtime::AvailableModelCatalog::new(fast_models, strong_models, recovery_models);
-
-        let mut tool_errors = Vec::new();
-        let mut report = None;
-        let mut evidence_fp = None;
-
-        if let Some(sid) = session_id {
-            let workspace = match workspace_id {
-                Some(id) => arabica_protocol::WorkspaceId::new(id),
-                None => crate::host::workspace_id_for(&std::env::current_dir()?),
-            };
-            let session = arabica_protocol::SessionId::new(sid);
-            let sessions = arabica_adapters::SqliteSessionRepository::new(&home);
-            use arabica_session::SessionStore;
-            let stored = sessions.read(&workspace, &session)?;
-            let config = crate::config::user_config_evaluation(&home).unwrap_or_default();
-            let evidence = arabica_runtime::EvaluationEvidence::from_history(&stored.events);
-            let registry = arabica_runtime::EvaluationRegistry::builtins(&config)?;
-            let model_eval = registry.model(&config.model_strategy, &evidence)?;
-            evidence_fp = Some(evidence.fingerprint.clone());
-
-            for env in &stored.events {
-                if let arabica_protocol::Event::ToolCallCompleted { name, is_error: true, .. } = &env.event {
-                    tool_errors.push((name.clone(), 1_u64));
-                }
-            }
-            if let Some(group) = model_eval.data.groups.first() {
-                report = Some(group.report.clone());
-            }
-        }
-
-        let mut proposed_records = Vec::new();
-        for base in &base_records {
-            let proposals = arabica_runtime::generate_bounded_proposals(
-                &base.policy,
-                &catalog,
-                &[],
-                report.as_ref(),
-                &tool_errors,
-                evidence_fp.clone(),
-            );
-            for prop in proposals {
-                let rec = arabica_runtime::GeneratedPolicyRecord::new(
-                    prop.base_policy_id.clone(),
-                    prop.candidate_version,
-                    "candidate",
-                    prop.proposed_policy.clone(),
-                    prop.evidence.source_fingerprint.clone(),
-                    prop.rationale.clone(),
-                ).with_proposal(prop);
-                db.save_policy_version(&rec)?;
-                proposed_records.push(rec);
-            }
-        }
-
-        Ok(proposed_records)
-    })();
-
+    let result = arabica_adapters::default_arabica_home()
+        .map_err(Into::into)
+        .and_then(|home| {
+            let mut db =
+                arabica_adapters::SqliteEvaluationStore::open(&home.join("evaluation.sqlite3"))?;
+            propose_policies(
+                &mut db,
+                &home,
+                &std::env::current_dir()?,
+                session_id,
+                policy_id,
+                workspace_id,
+            )
+        });
     match result {
         Ok(proposed) => {
             if json {
