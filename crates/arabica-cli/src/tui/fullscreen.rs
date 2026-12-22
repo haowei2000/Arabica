@@ -367,33 +367,29 @@ fn render_footer(frame: &mut Frame, app: &App, transcript: &Transcript, layout: 
     // ---- hints row ----
     if let Some(hints_index) = hints_index {
         let width = sections[hints_index].width;
-        let hints = if app.permission_prompt.is_some() {
-            if width < 100 {
-                " ↑↓ choose · Enter confirm · Esc deny · Ctrl+C cancel"
-            } else {
-                " ↑↓ choose · Enter confirm · y once · a session · n deny · v deny session · Esc deny · Ctrl+C cancel"
-            }
+        let mut hints = if app.permission_prompt.is_some() {
+            " ↑↓ choose · Enter confirm · Esc deny · Ctrl+C cancel · y once · a session · n deny · v deny session"
         } else if app.completion.is_some() {
             " ↑↓ choose · Tab/Enter accept · Esc close"
         } else if app.resume_pick {
-            " Enter a number or id prefix to resume · Esc cancel"
+            " Number or ID prefix · Esc cancel"
         } else if app.search.is_some() {
             " F3 next · Shift+F3 previous · Esc close"
         } else if app.highlighted.is_some() && !app.busy {
-            " ↑↓ block · Enter/c copy · Ctrl+End latest · Esc close"
+            " ↑↓ block · Enter/c copy · Esc close · Ctrl+End latest"
         } else if app.busy {
-            " Esc/Ctrl+C cancel · type to queue · Ctrl+End latest"
-        } else if width < 100 {
-            if app.keyboard_enhanced {
-                " Enter send · Shift+Enter newline · ↑↓ history · Ctrl+C clear/exit · Ctrl+End latest"
-            } else {
-                " Enter send · Ctrl+J newline · ↑↓ history · Ctrl+C clear/exit · Ctrl+End latest"
-            }
+            " Ctrl+C stop · Enter queue · Ctrl+End latest"
         } else if app.keyboard_enhanced {
-            " Enter send · Shift+Enter newline · ↑↓ history · Ctrl+C clear/exit · Ctrl+D delete/exit · Ctrl+A/E line · Ctrl+←/→ word · Ctrl+End latest · /help"
+            " Enter send · /help · Ctrl+C clear/exit · Shift+Enter newline · ↑↓ history · Ctrl+End latest"
         } else {
-            " Enter send · Ctrl+J newline · ↑↓ history · Ctrl+C clear/exit · Ctrl+D delete/exit · Ctrl+A/E line · Ctrl+←/→ word · Ctrl+End latest · /help"
+            " Enter send · /help · Ctrl+C clear/exit · Ctrl+J newline · ↑↓ history · Ctrl+End latest"
         };
+        while hints.width() > usize::from(width) {
+            let Some((shorter, _)) = hints.rsplit_once(" · ") else {
+                break;
+            };
+            hints = shorter;
+        }
         frame.render_widget(
             Paragraph::new(Line::styled(hints, theme::muted())),
             sections[hints_index],
@@ -423,11 +419,15 @@ fn render_footer(frame: &mut Frame, app: &App, transcript: &Transcript, layout: 
                 }
             })
             .unwrap_or_default();
-        let queued_status = if app.queued.is_empty() {
-            String::new()
-        } else {
-            format!(" · {} queued", app.queued.len())
-        };
+        let queued_status = app.queued.front().map_or_else(String::new, |next| {
+            let preview: String = next
+                .trim()
+                .chars()
+                .take(24)
+                .take_while(|ch| !ch.is_control())
+                .collect();
+            format!(" · {} queued · Next: {preview}", app.queued.len())
+        });
         let verbose_status = if app.verbose { " · verbose" } else { "" };
         let thinking_status = if app.show_thinking {
             ""

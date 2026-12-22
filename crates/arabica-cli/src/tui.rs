@@ -422,15 +422,10 @@ fn base64(data: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(data)
 }
 
-/// Copies a block's plain text to the system clipboard: OSC 52 first (SSH
-/// transparent), then the platform command as fallback (macOS `pbcopy`,
-/// Linux `wl-copy`/`xclip`, Windows `clip.exe`). Returns the copied lines.
-fn copy_block_to_clipboard(transcript: &Transcript, block: usize) -> std::io::Result<usize> {
+/// OSC 52 has no acknowledgement. Only the local helper can confirm a copy.
+fn copy_block_to_clipboard(transcript: &Transcript, block: usize) -> io::Result<()> {
     use std::io::Write;
-    let (start, end) = match transcript.blocks.get(block) {
-        Some(span) => *span,
-        None => return Ok(0),
-    };
+    let (start, end) = transcript.blocks[block];
     let text = transcript
         .copy_texts
         .get(block)
@@ -459,22 +454,17 @@ fn copy_block_to_clipboard(transcript: &Transcript, block: usize) -> std::io::Re
     };
     #[cfg(windows)]
     let command = "clip";
-    if let Ok(mut child) = std::process::Command::new(
-        command
-            .split_whitespace()
-            .next()
-            .expect("command has a program"),
-    )
-    .args(command.split_whitespace().skip(1))
-    .stdin(std::process::Stdio::piped())
-    .spawn()
-    {
-        if let Some(stdin) = child.stdin.as_mut() {
-            let _ = stdin.write_all(text.as_bytes());
-        }
-        let _ = child.wait();
+    let mut args = command.split_whitespace();
+    let mut child = std::process::Command::new(args.next().unwrap())
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    let write = child.stdin.take().unwrap().write_all(text.as_bytes());
+    if !child.wait()?.success() {
+        return Err(io::Error::other("clipboard helper failed"));
     }
-    Ok(text.lines().count().max(1))
+    write
 }
 
 /// Moves the scroll anchor one block up or down. The highlight itself is
@@ -972,6 +962,7 @@ const COMMANDS: &[&str] = &[
     "/context",
     "/diff",
     "/exit",
+    "/find",
     "/help",
     "/model",
     "/policy",
@@ -1224,23 +1215,15 @@ impl Default for App {
 impl App {
     /// Starts (or restarts) a search with `query`, anchored at the first
     /// match.
-    fn start_search(&mut self, transcript: &Transcript, query: &str) -> usize {
-        if query.is_empty() {
-            self.search = None;
-            return 0;
-        }
+    fn start_search(&mut self, transcript: &Transcript, query: &str) {
         let query = query.to_lowercase();
-        let mut hits = search_hits(transcript, &query);
-        let first = hits.next();
-        let count = usize::from(first.is_some()) + hits.count();
-        self.search = Some(Search { query, current: 0 });
-        if self.scroll_pinned {
-            self.new_output_baseline = Some(transcript.blocks.len());
-        }
-        if let Some(hit) = first {
+        if let Some(hit) = search_hits(transcript, &query).next() {
+            if self.scroll_pinned {
+                self.new_output_baseline = Some(transcript.blocks.len());
+            }
             self.jump_search_to_visible(transcript, &hit);
         }
-        count
+        self.search = Some(Search { query, current: 0 });
     }
 
     /// Cycle through matches in either direction.
@@ -1687,8 +1670,19 @@ mod turn;
 use turn::run_turn;
 
 impl App {
-    fn permission_cleanup(&mut self) {
-        // Reserved for future pending-permission UI state.
+    fn restore_queued_drafts(&mut self) {
+        let count = self.queued.len();
+        if count == 0 {
+            return;
+        }
+        if !self.input.is_empty() {
+            self.queued.push_back(std::mem::take(&mut self.input));
+        }
+        self.input = self.queued.drain(..).collect::<Vec<_>>().join("\n\n");
+        self.cursor = self.input.len();
+        self.vertical_column = None;
+        self.refresh_completion();
+        self.status.push_str(&format!(" · {count} queued → draft"));
     }
 }
 
@@ -1718,11 +1712,7 @@ fn command(
                     "usage: /find <text>  (F3/Shift+F3 jump, Esc exits search)",
                 );
             } else {
-                let hits = app.start_search(transcript, query);
-                print_dim(
-                    transcript,
-                    &format!("search: {hits} matches (F3/Shift+F3 jump, Esc exits)"),
-                );
+                app.start_search(transcript, query);
             }
         }
         "/help" => {
@@ -2064,7 +2054,6 @@ async fn run_inner_with_model_configs(
     )
     .await?;
     let mut app = App::new(&session);
-    app.status = format!("session {}", session.session_id);
 
     enable_raw_mode()?;
     // Without the kitty keyboard protocol most terminals send Shift+Enter
@@ -2238,19 +2227,10 @@ async fn run_inner_with_model_configs(
                     || (key.code == KeyCode::Char('c') && key.modifiers.is_empty()))
             {
                 let block = app.highlighted.expect("checked above");
-                let copied = match copy_block_to_clipboard(&transcript, block) {
-                    Ok(copied) => copied,
-                    Err(error) => {
-                        print_error(&mut transcript, &error.to_string());
-                        0
-                    }
+                app.status = match copy_block_to_clipboard(&transcript, block) {
+                    Ok(()) => "Copied".to_owned(),
+                    Err(_) => "Clipboard copy unconfirmed".to_owned(),
                 };
-                if copied > 0 {
-                    print_dim(
-                        &mut transcript,
-                        &format!("  \u{29c9} copied {copied} lines"),
-                    );
-                }
                 draw(&mut terminal, &app, &transcript)?;
                 continue;
             }
@@ -2604,6 +2584,17 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_queue_preserves_order_and_the_unfinished_draft() {
+        let mut app = App::default();
+        app.queued.extend(["first".into(), "第二".into()]);
+        app.insert("unfinished");
+        app.restore_queued_drafts();
+        assert!(app.queued.is_empty());
+        assert_eq!(app.input, "first\n\n第二\n\nunfinished");
+        assert_eq!(app.cursor, app.input.len());
+    }
+
+    #[test]
     fn word_shortcuts_keep_the_cursor_on_utf8_boundaries() {
         for code in [KeyCode::Left, KeyCode::Backspace, KeyCode::Char('w')] {
             let mut app = App::default();
@@ -2702,6 +2693,8 @@ mod tests {
         let models = vec!["m1".to_owned(), "m2".to_owned()];
         let slash = completion_for("/con", 4, &files, &models, &[], THINKING_LEVELS).unwrap();
         assert_eq!(slash.candidates, vec!["/context"]);
+        let find = completion_for("/fi", 3, &files, &models, &[], THINKING_LEVELS).unwrap();
+        assert_eq!(find.candidates, vec!["/find"]);
         let none = completion_for("/help", 5, &files, &models, &[], THINKING_LEVELS);
         assert!(none.is_none());
         let file = completion_for("@ma", 3, &files, &models, &[], THINKING_LEVELS).unwrap();
@@ -3153,7 +3146,7 @@ mod tests {
         transcript.push_block(vec![Line::raw("needle beta")]);
         let mut app = App::default();
         let rows = display_rows(&transcript, 80);
-        assert_eq!(app.start_search(&transcript, "NEEDLE"), 2);
+        app.start_search(&transcript, "NEEDLE");
         // First hit is "needle alpha" (line 100); anchored one row above.
         assert_eq!(app.scroll_offset_rows, 99);
 

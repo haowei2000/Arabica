@@ -164,6 +164,19 @@ fn handle_input(
 
         return;
     }
+    if let InputEvent::Key(key) = &key
+        && key.kind == KeyEventKind::Press
+        && key.code == KeyCode::Char('c')
+        && key.modifiers == KeyModifiers::CONTROL
+    {
+        cancellation.cancel();
+        if let Some(request) = pending.take() {
+            let _ = request.reply.send(PermissionDecision::deny_once());
+            app.permission_prompt = None;
+        }
+        app.status = "Cancelling".to_owned();
+        return;
+    }
     if pending.is_some() {
         if let InputEvent::Key(key) = key
             && key.kind == KeyEventKind::Press
@@ -222,21 +235,10 @@ fn handle_input(
                     .expect("permission pending")
                     .reply
                     .send(decision);
-                app.permission_prompt = None;
-                app.permission_shown_at = None;
-                app.permission_choice = 0;
                 app.status = "Working".to_owned();
-            } else if key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL {
-                let _ = pending
-                    .take()
-                    .expect("permission pending")
-                    .reply
-                    .send(PermissionDecision::deny_once());
                 app.permission_prompt = None;
                 app.permission_shown_at = None;
                 app.permission_choice = 0;
-                cancellation.cancel();
-                app.status = "Cancelling".to_owned();
             }
         }
     } else if let InputEvent::Key(key) = key {
@@ -255,12 +257,6 @@ fn handle_input(
                 cancellation.cancel();
                 app.status = "Cancelling".to_owned();
             }
-        } else if key.kind == KeyEventKind::Press
-            && key.code == KeyCode::Char('c')
-            && key.modifiers == KeyModifiers::CONTROL
-        {
-            cancellation.cancel();
-            app.status = "Cancelling".to_owned();
         } else if key.kind == KeyEventKind::Press
             && app.completion.is_none()
             && (matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
@@ -293,15 +289,14 @@ fn handle_input(
             }
         } else {
             match handle_editor(app, InputEvent::Key(key)) {
-                EditorAction::Submit(text) => {
+                EditorAction::Submit(text) if !text.trim().is_empty() => {
                     app.queued.push_back(text);
                     app.scroll_pinned = true;
                     app.scroll_anchor = None;
                     app.new_output_baseline = None;
                     app.highlighted = None;
                 }
-                EditorAction::None => {}
-                EditorAction::Exit => {}
+                _ => {}
             }
         }
     }
@@ -384,28 +379,35 @@ pub(super) async fn run_turn(
     flush_reasoning(transcript, app);
     flush_live(transcript, app);
     app.busy = false;
-    app.permission_cleanup();
+    app.permission_prompt = None;
+    let mut completed = false;
+    let mut cancelled = cancellation.is_cancelled();
     match result {
         Ok(events) => {
-            app.status = "Ready".to_owned();
             for event in events {
                 match event.event {
+                    Event::RunCompleted { .. } => completed = true,
                     Event::RunFailed { message } => {
-                        app.status = "Failed".to_owned();
-                        print_error(transcript, &format!("✗ {message}"));
+                        print_error(transcript, &format!("✗ {message}"))
                     }
-                    Event::RunCancelled => {
-                        app.status = "Cancelled".to_owned();
-                        print_dim(transcript, "run cancelled");
-                    }
+                    Event::RunCancelled => cancelled = true,
                     _ => {}
                 }
             }
         }
-        Err(error) => {
-            app.status = "Failed".to_owned();
-            print_error(transcript, &error.to_string());
+        Err(error) => print_error(transcript, &error.to_string()),
+    }
+    if completed && !cancelled {
+        app.status = "Ready".to_owned();
+    } else {
+        app.status = if cancelled {
+            print_dim(transcript, "run cancelled");
+            "Cancelled"
+        } else {
+            "Failed"
         }
+        .to_owned();
+        app.restore_queued_drafts();
     }
     draw(terminal, app, transcript)?;
     Ok(())
