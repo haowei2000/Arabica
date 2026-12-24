@@ -305,7 +305,8 @@ fn openai_codec_maps_tool_schema_calls_and_results_bidirectionally() {
         "usage": {
             "prompt_tokens": 10,
             "completion_tokens": 4,
-            "prompt_tokens_details": {"cached_tokens": 3}
+            "prompt_tokens_details": {"cached_tokens": 3},
+            "completion_tokens_details": {"reasoning_tokens": 2}
         }
     }))
     .expect("provider response parses");
@@ -315,6 +316,7 @@ fn openai_codec_maps_tool_schema_calls_and_results_bidirectionally() {
     assert_eq!(decoded.finish_reason, Some(FinishReason::ToolCalls));
     assert_eq!(decoded.usage.input_tokens, 10);
     assert_eq!(decoded.usage.cached_input_tokens, 3);
+    assert_eq!(decoded.usage.reasoning_output_tokens, 2);
     assert!(matches!(
         &decoded.items[0],
         RuntimeItem::Reasoning(ReasoningItem {

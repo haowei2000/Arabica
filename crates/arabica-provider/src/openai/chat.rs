@@ -555,12 +555,20 @@ struct OpenAiUsage {
     completion_tokens: u64,
     #[serde(default)]
     prompt_tokens_details: Option<OpenAiPromptTokensDetails>,
+    #[serde(default)]
+    completion_tokens_details: Option<OpenAiCompletionTokensDetails>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct OpenAiPromptTokensDetails {
     #[serde(default)]
     cached_tokens: u64,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct OpenAiCompletionTokensDetails {
+    #[serde(default)]
+    reasoning_tokens: u64,
 }
 
 impl ApiCodec for OpenAiChatCodec {
@@ -737,7 +745,9 @@ impl ApiCodec for OpenAiChatCodec {
                     .prompt_tokens_details
                     .map_or(0, |details| details.cached_tokens),
                 cache_creation_input_tokens: 0,
-                reasoning_output_tokens: 0,
+                reasoning_output_tokens: usage
+                    .completion_tokens_details
+                    .map_or(0, |details| details.reasoning_tokens),
             },
             provider_state: None,
         })
